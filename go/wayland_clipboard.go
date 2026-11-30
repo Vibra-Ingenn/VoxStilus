@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -66,9 +68,17 @@ type activeClipSource struct {
 	id           uint32
 	entries      []ClipboardEntry
 	byMime       map[string][]byte
+	temporary    bool
+	armed        bool
+	sendCount    int
+	lastSendAt   time.Time
 	cancelled    bool
 	consumedCh   chan struct{}
 	consumedOnce sync.Once
+}
+
+func isMetadataHintMime(mime string) bool {
+	return strings.EqualFold(strings.TrimSpace(mime), "x-kde-passwordmanagerhint")
 }
 
 func (s *activeClipSource) markConsumed() {
@@ -637,7 +647,9 @@ func (c *WaylandClipboard) dispatchEvent(objID uint32, op uint16, payload []byte
 			mime, _, _ := wlParseString(payload)
 			fd := c.popFD(pendingFDs)
 			data, found := src.lookupMime(mime)
-			if found {
+			if found && src.armed && !isMetadataHintMime(mime) {
+				src.sendCount++
+				src.lastSendAt = time.Now()
 				src.markConsumed()
 			}
 			c.stateMu.Unlock()
@@ -754,9 +766,12 @@ func (c *WaylandClipboard) Snapshot() ([]ClipboardEntry, error) {
 	c.stateMu.Lock()
 	if c.latestOwnSrc != 0 {
 		if src, ok := c.sources[c.latestOwnSrc]; ok && !src.cancelled {
-			cloned := make([]ClipboardEntry, len(src.entries))
-			for i, e := range src.entries {
-				cloned[i] = ClipboardEntry{Mime: e.Mime, Data: append([]byte(nil), e.Data...)}
+			cloned := make([]ClipboardEntry, 0, len(src.entries))
+			for _, e := range src.entries {
+				if isMetadataHintMime(e.Mime) {
+					continue
+				}
+				cloned = append(cloned, ClipboardEntry{Mime: e.Mime, Data: append([]byte(nil), e.Data...)})
 			}
 			c.stateMu.Unlock()
 			return cloned, nil
@@ -798,8 +813,26 @@ func (c *WaylandClipboard) SetText(text string) (uint32, error) {
 	})
 }
 
+// SetTemporaryText sets the Wayland CLIPBOARD for transient dictation paste, marking it
+// with x-kde-passwordManagerHint=secret so clipboard history daemons don't record or race it.
+func (c *WaylandClipboard) SetTemporaryText(text string) (uint32, error) {
+	b := []byte(text)
+	return c.setEntriesWithMode([]ClipboardEntry{
+		{Mime: "x-kde-passwordManagerHint", Data: []byte("secret")},
+		{Mime: "text/plain;charset=utf-8", Data: b},
+		{Mime: "text/plain", Data: b},
+		{Mime: "UTF8_STRING", Data: b},
+		{Mime: "TEXT", Data: b},
+		{Mime: "STRING", Data: b},
+	}, true)
+}
+
 // SetEntries registers a new long-lived Wayland data_source serving all MIME entries and flushes.
 func (c *WaylandClipboard) SetEntries(entries []ClipboardEntry) (uint32, error) {
+	return c.setEntriesWithMode(entries, false)
+}
+
+func (c *WaylandClipboard) setEntriesWithMode(entries []ClipboardEntry, temporary bool) (uint32, error) {
 	if err := c.EnsureConnected(); err != nil {
 		return 0, err
 	}
@@ -816,6 +849,7 @@ func (c *WaylandClipboard) SetEntries(entries []ClipboardEntry) (uint32, error) 
 		id:         srcID,
 		entries:    make([]ClipboardEntry, 0, len(entries)),
 		byMime:     make(map[string][]byte, len(entries)),
+		temporary:  temporary,
 		consumedCh: make(chan struct{}),
 	}
 	for _, e := range entries {
@@ -855,10 +889,36 @@ func (c *WaylandClipboard) SetEntries(entries []ClipboardEntry) (uint32, error) 
 	}
 
 	// Rule 3: Flush and confirm compositor activation before triggering /dev/uinput Ctrl+V.
-	if err := c.Roundtrip(500 * time.Millisecond); err != nil {
+	if err := c.Roundtrip(1200 * time.Millisecond); err != nil {
+		c.dropSource(srcID)
+		c.Close()
 		return 0, err
 	}
 	return srcID, nil
+}
+
+// ArmConsumption enables consumption tracking for srcID right before emitting Ctrl+V,
+// so eager background clipboard managers polling immediately on set_selection don't trigger early restore.
+func (c *WaylandClipboard) ArmConsumption(srcID uint32) {
+	if srcID == 0 {
+		return
+	}
+	c.stateMu.Lock()
+	if src, ok := c.sources[srcID]; ok && src != nil {
+		src.armed = true
+	}
+	c.stateMu.Unlock()
+}
+
+// IsOwnTemporarySelection reports whether the active Wayland clipboard owner is our own temporary paste source.
+func (c *WaylandClipboard) IsOwnTemporarySelection() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.latestOwnSrc == 0 {
+		return false
+	}
+	src, ok := c.sources[c.latestOwnSrc]
+	return ok && src != nil && !src.cancelled && src.temporary
 }
 
 func (c *WaylandClipboard) dropSource(srcID uint32) {
@@ -901,5 +961,34 @@ func (c *WaylandClipboard) WaitConsumed(srcID uint32, timeout time.Duration) boo
 		return true
 	case <-time.After(timeout):
 		return false
+	}
+}
+
+// WaitConsumedAndSettled waits for an armed read and then waits until MIME reads go quiet
+// for quietWindow (capped at maxSettle) so multi-MIME / XWayland targets finish pasting before restore.
+func (c *WaylandClipboard) WaitConsumedAndSettled(srcID uint32, firstReadTimeout, quietWindow, maxSettle time.Duration) bool {
+	if !c.WaitConsumed(srcID, firstReadTimeout) {
+		return false
+	}
+	start := time.Now()
+	for {
+		c.stateMu.Lock()
+		src, ok := c.sources[srcID]
+		cancelled := !ok || src == nil || src.cancelled || c.latestOwnSrc != srcID
+		var lastSend time.Time
+		if ok && src != nil {
+			lastSend = src.lastSendAt
+		}
+		c.stateMu.Unlock()
+		if cancelled {
+			return true
+		}
+		if !lastSend.IsZero() && time.Since(lastSend) >= quietWindow {
+			return true
+		}
+		if time.Since(start) >= maxSettle {
+			return true
+		}
+		time.Sleep(40 * time.Millisecond)
 	}
 }

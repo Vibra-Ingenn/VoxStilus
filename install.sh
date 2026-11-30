@@ -52,9 +52,13 @@ EOF
 update-desktop-database "$APP_DIR" 2>/dev/null || true
 
 echo "==> Installing systemd --user service..."
-install -m 0644 "$REPO_DIR/systemd/talk-to-type.service" "$SYSTEMD_DIR/talk-to-type.service"
+if systemctl --user is-enabled --quiet talk-to-type.service 2>/dev/null || systemctl --user is-active --quiet talk-to-type.service 2>/dev/null; then
+  systemctl --user disable --now talk-to-type.service 2>/dev/null || true
+fi
+rm -f "$SYSTEMD_DIR/talk-to-type.service"
+install -m 0644 "$REPO_DIR/systemd/voxstilus.service" "$SYSTEMD_DIR/voxstilus.service"
 systemctl --user daemon-reload
-systemctl --user enable --now talk-to-type.service
+systemctl --user enable --now voxstilus.service
 
 echo ""
 echo "VoxStilus (Talk-n' Type) is installed and running!"

@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -7,10 +9,27 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+var userBrokePasteContext atomic.Bool
+
+func noteUserKeyContextBreak(evCode uint16, evVal int32) {
+	if evVal != 1 {
+		return
+	}
+	switch evCode {
+	case 1, 14, 15, 28, 57, 96: // Esc, Backspace, Tab, Enter, Space, KpEnter
+		userBrokePasteContext.Store(true)
+	}
+}
+
+func consumeUserBrokeContext() bool {
+	return userBrokePasteContext.Swap(false)
+}
 
 // Linux evdev constants (64-bit input_event = 24 bytes: 16B timeval + 2B type + 2B code + 4B value).
 const (
@@ -191,6 +210,7 @@ func (k *KeyListener) readLoop(path string, f *os.File, stopCh <-chan struct{}) 
 				continue
 			}
 			if !k.isRecording() {
+				noteUserKeyContextBreak(evCode, evVal)
 				globalEditTracker.OnEvdevKey(evCode, evVal)
 			}
 		}

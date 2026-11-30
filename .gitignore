@@ -8,3 +8,5 @@ go/.*.bak-*
 
 # Local raw working artwork (curated assets live in assets/)
 Product-Pics/
+cards/
+go/voxstilus.exe
