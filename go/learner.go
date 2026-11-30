@@ -18,6 +18,9 @@ var learnerStopwords = map[string]struct{}{
 	"they": {}, "have": {}, "was": {}, "were": {}, "are": {}, "you": {}, "your": {},
 	"not": {}, "but": {}, "what": {}, "all": {}, "can": {}, "had": {}, "her": {},
 	"his": {}, "one": {}, "our": {}, "out": {}, "has": {}, "she": {}, "him": {},
+	"in": {}, "on": {}, "at": {}, "to": {}, "of": {}, "is": {}, "it": {},
+	"as": {}, "by": {}, "or": {}, "an": {}, "be": {}, "we": {}, "do": {},
+	"if": {}, "so": {}, "up": {}, "no": {}, "my": {}, "me": {},
 }
 
 // evdev keycodes -> unshifted / shifted printable characters

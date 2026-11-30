@@ -18,15 +18,6 @@ type RecordingEntry struct {
 
 var recordingsMu sync.Mutex
 
-func dataHomeDir() string {
-	base := os.Getenv("XDG_DATA_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".local", "share")
-	}
-	return filepath.Join(base, "talk-to-type")
-}
-
 func saveSessionRecording(pcm []byte, text string, durationSec float64, retentionHours int) {
 	if len(pcm) == 0 {
 		return

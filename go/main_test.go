@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -97,12 +95,74 @@ func TestScratchCommandDetection(t *testing.T) {
 	}
 }
 
-func TestResolveKeyCode(t *testing.T) {
-	if resolveKeyCode("KEY_RIGHTALT") != 100 {
-		t.Fatalf("expected 100 for KEY_RIGHTALT")
+func TestWhisperSilenceHallucinationGuard(t *testing.T) {
+	for _, s := range []string{"Thank you for watching!", "Thanks for watching!", "you", ".", "[BLANK_AUDIO]"} {
+		if !isWhisperSilenceHallucination(s, 0.014) {
+			t.Fatalf("expected %q at low rms 0.014 to be treated as silence hallucination", s)
+		}
 	}
-	if resolveKeyCode("RIGHTALT") != 100 {
-		t.Fatalf("expected 100 for RIGHTALT")
+	if isWhisperSilenceHallucination("Thank you for watching!", 0.11) {
+		t.Fatalf("did not expect normal-volume speech (rms 0.11) to be suppressed")
+	}
+	if isWhisperSilenceHallucination("Let's fix the clipboard bug.", 0.02) {
+		t.Fatalf("did not expect real words at rms 0.02 to be suppressed")
+	}
+	if got := processText("Thanks for watching!\nof soft attack you don't do much damage", Config{}); got != "of soft attack you don't do much damage" {
+		t.Fatalf("expected leading hallucination line stripped, got %q", got)
+	}
+	if got := processText("Subs by www.zeoranger.co.uk\nreal words here", Config{}); got != "real words here" {
+		t.Fatalf("expected leading subs-by line stripped, got %q", got)
+	}
+}
+
+func TestShortClipAndPromptEchoFiltering(t *testing.T) {
+	prompt := "Adeptus Camini, Kvantum, KDE Plasma, VoxStilus"
+	if !isShortOrSilentJunk("Thank you.", 0.70, 0.0055, prompt) {
+		t.Fatalf("expected short 'Thank you.' at 0.70s to be dropped")
+	}
+	if !isShortOrSilentJunk("you", 0.90, 0.0496, prompt) {
+		t.Fatalf("expected short 'you' at 0.90s regardless of rms to be dropped")
+	}
+	if !isShortOrSilentJunk("Subs by www.zeoranger.co.uk", 1.10, 0.05, prompt) {
+		t.Fatalf("expected short 'Subs by ...' to be dropped")
+	}
+	if !isShortOrSilentJunk("Kvantum,", 1.30, 0.0107, prompt) {
+		t.Fatalf("expected quiet prompt-word echo 'Kvantum,' to be dropped")
+	}
+	if !isShortOrSilentJunk("Kvantum, Kvantum, Kvantum, Kvantum,", 1.40, 0.018, prompt) {
+		t.Fatalf("expected repeated quiet word to be dropped")
+	}
+	for _, realShort := range []string{"Yes.", "No.", "Okay."} {
+		if isShortOrSilentJunk(realShort, 0.80, 0.12, prompt) {
+			t.Fatalf("expected real short reply %q at rms 0.12 to be kept", realShort)
+		}
+	}
+}
+
+func TestConsecutiveDictationSpacingAndPunctuation(t *testing.T) {
+	if got := formatConsecutivePaste("I don't know", "Oh, you know what?"); got != ". Oh, you know what?" {
+		t.Fatalf("expected period+space before new capitalized sentence, got %q", got)
+	}
+	if got := formatConsecutivePaste("I don't know.", "oh, you know what?"); got != " Oh, you know what?" {
+		t.Fatalf("expected space+capital after period, got %q", got)
+	}
+	if got := formatConsecutivePaste("I want to", "go home"); got != " go home" {
+		t.Fatalf("expected lowercase continuation space without extra period, got %q", got)
+	}
+	if got := formatConsecutivePaste("Hello", ", world"); got != ", world" {
+		t.Fatalf("did not expect leading space before punctuation, got %q", got)
+	}
+}
+
+func TestParseActivePlaybackStreams(t *testing.T) {
+	raw := []byte(`[
+		{"index": 10, "corked": true, "mute": false, "volume": {"front-left": {"value_percent": "100%"}}, "properties": {"application.name": "Firefox", "application.process.binary": "firefox"}},
+		{"index": 11, "corked": false, "mute": false, "volume": {"front-left": {"value_percent": "100%"}}, "properties": {"application.name": "pw-cat", "application.process.binary": "pw-cat"}},
+		{"index": 12, "corked": false, "mute": false, "volume": {"front-left": {"value_percent": "85%"}}, "properties": {"application.name": "Google Chrome", "application.process.binary": "chrome"}}
+	]`)
+	got := parseActivePlaybackStreams(raw)
+	if len(got) != 1 || got[0].index != 12 || got[0].prevPct != "85%" {
+		t.Fatalf("expected only active stream 12 at 85%%, got %#v", got)
 	}
 }
 
@@ -269,70 +329,6 @@ func TestCustomHeardToPairs(t *testing.T) {
 	}
 }
 
-func TestUInputSequenceAndLayout(t *testing.T) {
-	guiSteps := buildPasteKeySteps(false)
-	if len(guiSteps) != 4 || guiSteps[0] != (keyAction{uinputKeyLeftCtrl, true}) || guiSteps[3] != (keyAction{uinputKeyLeftCtrl, false}) {
-		t.Fatalf("unexpected GUI paste key sequence: %#v", guiSteps)
-	}
-	termSteps := buildPasteKeySteps(true)
-	if len(termSteps) != 6 || termSteps[1] != (keyAction{uinputKeyLeftShift, true}) || termSteps[4] != (keyAction{uinputKeyLeftShift, false}) || termSteps[5] != (keyAction{uinputKeyLeftCtrl, false}) {
-		t.Fatalf("unexpected terminal paste key sequence: %#v", termSteps)
-	}
-	ev := encodeInputEvent(uinputEvKey, uinputKeyLeftCtrl, 1)
-	if len(ev) != 24 || binary.LittleEndian.Uint16(ev[16:18]) != uinputEvKey || binary.LittleEndian.Uint16(ev[18:20]) != uinputKeyLeftCtrl || binary.LittleEndian.Uint32(ev[20:24]) != 1 {
-		t.Fatalf("unexpected input_event wire bytes: %x", ev)
-	}
-	setup := encodeUInputSetup("voxstilus-uinput")
-	if len(setup) != 92 || !bytes.HasPrefix(setup[8:], []byte("voxstilus-uinput\x00")) {
-		t.Fatalf("unexpected uinput_setup buffer")
-	}
-}
-
-func TestWaylandWireFramingAndMimeFilter(t *testing.T) {
-	bind := wlRegistryBindPayload(42, "zwlr_data_control_manager_v1", 2, 7)
-	// name(4) + strLen(4) + "zwlr_data_control_manager_v1\0"(29 padded->32) + ver(4) + id(4) = 48
-	if len(bind) != 48 {
-		t.Fatalf("expected 48-byte bind payload, got %d", len(bind))
-	}
-	if binary.LittleEndian.Uint32(bind[0:4]) != 42 {
-		t.Fatalf("expected global name 42")
-	}
-	iface, adv, ok := wlParseString(bind[4:])
-	if !ok || iface != "zwlr_data_control_manager_v1" || adv != 36 {
-		t.Fatalf("wlParseString got (%q, %d, %v)", iface, adv, ok)
-	}
-	if binary.LittleEndian.Uint32(bind[4+adv:8+adv]) != 2 || binary.LittleEndian.Uint32(bind[8+adv:12+adv]) != 7 {
-		t.Fatalf("version/new_id mismatch in bind payload")
-	}
-
-	frame := wlBuildFrame(7, 1, []byte{1, 2, 3, 4})
-	if binary.LittleEndian.Uint32(frame[0:4]) != 7 || binary.LittleEndian.Uint32(frame[4:8]) != (uint32(12)<<16|1) {
-		t.Fatalf("unexpected frame header: %x", frame[:8])
-	}
-
-	if isSnapshotableMime("TARGETS") || isSnapshotableMime("SAVE_TARGETS") {
-		t.Fatalf("expected X11 meta targets to be skipped during snapshot")
-	}
-	if !isSnapshotableMime("text/plain;charset=utf-8") || !isSnapshotableMime("image/png") || !isSnapshotableMime("UTF8_STRING") {
-		t.Fatalf("expected standard MIME and UTF8_STRING to be snapshotable")
-	}
-
-	src := &activeClipSource{
-		id:         99,
-		byMime:     map[string][]byte{"text/plain;charset=utf-8": []byte("hello")},
-		consumedCh: make(chan struct{}),
-	}
-	if got, ok := src.lookupMime("text/plain; charset=utf-8"); !ok || string(got) != "hello" {
-		t.Fatalf("expected fuzzy text/plain mime lookup to succeed, got (%q, %v)", string(got), ok)
-	}
-	src.markConsumed()
-	clip := newWaylandClipboard()
-	clip.sources[99] = src
-	if !clip.WaitConsumed(99, 50*time.Millisecond) {
-		t.Fatalf("expected WaitConsumed to return true after markConsumed")
-	}
-}
-
 type mockPreviewSink struct {
 	events []string
 }
@@ -356,62 +352,3 @@ func TestFeedbackAndPreviewSinkHook(t *testing.T) {
 	}
 }
 
-func TestLiveWaylandClipboardRoundtrip(t *testing.T) {
-	if os.Getenv("VOXSTILUS_LIVE_WAYLAND_TEST") != "1" {
-		t.Skip("set VOXSTILUS_LIVE_WAYLAND_TEST=1 to run live compositor clipboard test")
-	}
-	clip := newWaylandClipboard()
-	if err := clip.EnsureConnected(); err != nil {
-		t.Fatalf("EnsureConnected failed: %v", err)
-	}
-	defer clip.Close()
-
-	origSnap, err := clip.Snapshot()
-	if err != nil {
-		t.Fatalf("Snapshot failed: %v", err)
-	}
-	if len(origSnap) > 0 {
-		defer func() {
-			// Restore original text synchronously via wl-copy so short-lived test process exit doesn't drop offer.
-			for _, e := range origSnap {
-				if e.Mime == "text/plain;charset=utf-8" || e.Mime == "text/plain" {
-					cmd := exec.Command("wl-copy")
-					cmd.Stdin = bytes.NewReader(e.Data)
-					_ = cmd.Run()
-					break
-				}
-			}
-		}()
-	}
-
-	const probe = "voxstilus-live-wayland-clipboard-probe"
-	srcID, err := clip.SetText(probe)
-	if err != nil {
-		t.Fatalf("SetText failed: %v", err)
-	}
-	if clip.WasCancelled(srcID) {
-		t.Fatalf("source unexpectedly marked cancelled")
-	}
-
-	out, err := exec.Command("wl-paste", "--no-newline").Output()
-	if err != nil {
-		t.Fatalf("wl-paste failed reading from pure-Go data-control source: %v", err)
-	}
-	if string(out) != probe {
-		t.Fatalf("wl-paste got %q, want %q", string(out), probe)
-	}
-
-	// Verify SetEntries restores multi-MIME entries cleanly back onto compositor.
-	if len(origSnap) > 0 {
-		restSrc, err := clip.SetEntries(origSnap)
-		if err != nil {
-			t.Fatalf("SetEntries restore failed: %v", err)
-		}
-		if clip.WasCancelled(restSrc) {
-			t.Fatalf("restored source unexpectedly marked cancelled")
-		}
-		if !clip.WasCancelled(srcID) {
-			t.Fatalf("expected temporary probe source %d to be cancelled after restore", srcID)
-		}
-	}
-}

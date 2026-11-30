@@ -1,5 +1,6 @@
 # Compiled binary, backups & local runtime state
 go/voxstilus
+go/voxstilus.exe
 go/voxstilus.backup-*
 go/.*.bak-*
 *.bak-*
@@ -8,5 +9,3 @@ go/.*.bak-*
 
 # Local raw working artwork (curated assets live in assets/)
 Product-Pics/
-cards/
-go/voxstilus.exe

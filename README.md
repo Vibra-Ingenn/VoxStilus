@@ -2,13 +2,13 @@
   <img src="assets/icons/voxstilus-256.png" alt="VoxStilus (Talk-n' Type) icon" width="136">
 </p>
 
-# VoxStilus (Talk-n' Type): local hold-to-talk voice keyboard for Linux Wayland
+# VoxStilus (Talk-n' Type): local hold-to-talk voice keyboard for Linux & Windows
 
 > **INIM** *(spoken word)* + **DUB-SAR** *(the scribe who inscribes it permanently)*
 
 Hold a key, talk, let go — **your finished words paste cleanly into whatever window you were in**, without stealing focus, without typing half-finished words mid-sentence, and without wiping out what you had copied to your clipboard.
 
-One static pure-Go binary (`CGO_ENABLED=0`). No Python, no `pip`, no Node, no Docker, no Cgo. Built for **COSMIC**, **Niri**, and **KDE Plasma Wayland**.
+One static pure-Go binary (`CGO_ENABLED=0`). No Python, no `pip`, no Node, no Docker, no Cgo. Built for **Windows 10/11** and **Linux Wayland** (**COSMIC**, **Niri**, and **KDE Plasma**).
 
 <p align="center">
   <img src="assets/banner-stylus-tablet.jpg" alt="Reed stylus inscribing glowing cuneiform onto a standing clay tablet from a cyan voice waveform" width="900">
@@ -22,6 +22,10 @@ Free and open source (MIT).
 
 ## What makes it different
 
+On both systems: hold a key, talk, let go; the words land in the window you were in, your clipboard comes back afterwards, and your
+speech never leaves your PC. **On Windows** that's a global keyboard hook, `winmm` microphone capture, the Windows clipboard (every
+format saved and restored) and a tray icon. **On Linux** it's the Wayland details below.
+
 - **Headless in-memory pipeline (zero focus steal):** While you hold your talk key, PipeWire audio streams into a fixed circular RAM buffer (~9.6 MB cap) and live previews stay strictly inside VoxStilus's internal UI (`http://127.0.0.1:18081`). Background windows never receive stray keystrokes or backspaces mid-speech.
 - **Non-stealing audio chimes:** Subtle pre-synthesized PipeWire start/stop earcons let you know recording is active without popping up focus-stealing windows.
 - **Saves and restores your clipboard:** Talks natively to Wayland's `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` inside a persistent pure-Go loop — snapshots your existing clipboard (MIME types + bytes), flushes the transcript with `wl_display.sync`, emits a single clean paste via `/dev/uinput` (`Ctrl+Shift+V` in terminals, `Ctrl+V` in GUI windows), waits until the target window reads the paste, and restores your previous clipboard automatically.
@@ -30,7 +34,7 @@ Free and open source (MIT).
   - **Guided 20-phrase drill:** Calibrates tricky state names, tech terms, and conversational speech in pure Go.
   - **Auto-Learning Backspace Corrections:** Backspace a misheard word right after pasting and retype it — VoxStilus silently learns `misheard -> correction` for next time.
 - **Code Writing Mode & Voice Commands:** Dictate `camelCase`, `snake_case`, `PascalCase`, `kebab-case`, `CONST_CASE`, spoken brackets/operators, `new line`, `new paragraph`, and `scratch that`.
-- **Media auto-ducking & optional local AI cleanup:** Lowers speaker volume (`wpctl`) + pauses media (`playerctl`) while recording, archives 24 hours of local `.wav` recordings, and optionally runs a punctuation/grammar pass through **[Janus](https://github.com/Vibra-Ingenn/Janus)** (default `:8080`) or Ollama (`:11434/v1/chat/completions`).
+- **Media auto-ducking & optional local AI cleanup:** Lowers speaker volume (`wpctl`) + pauses media (`playerctl`) while recording, archives 24 hours of local `.wav` recordings, and optionally runs a punctuation/grammar pass through **[Janus](https://github.com/Vibra-Ingenn/Janus)** (default `:8990` on Windows, `:8080` on Linux) or Ollama (`:11434/v1/chat/completions`).
 
 <p align="center">
   <img src="assets/banner-library.jpg" alt="Scribe in an ancient library as a cyan voice stream rises into glowing cuneiform tablets" width="900">
@@ -97,6 +101,35 @@ voxstilus --train
 
 ---
 
+## Quick start (Windows)
+
+One pure-Go executable (`voxstilus.exe`, `CGO_ENABLED=0`) with a system tray icon, global hold-to-talk keyboard hook, non-focus-stealing live preview pop-up, `winmm` microphone capture, multi-format clipboard save/restore, Windows-native voice calibration, and Settings UI at `http://127.0.0.1:18081`.
+
+### 1. Build `voxstilus.exe`
+
+There's no Windows download yet, so build it from this code (needs Go):
+
+```powershell
+cd go
+$env:CGO_ENABLED="0"
+$env:GOOS="windows"
+go build -ldflags "-H=windowsgui" -o voxstilus.exe .
+```
+
+### 2. Speech-to-text backend (`whisper-server.exe`)
+
+Place `whisper-server.exe` (from [whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases)) in:
+- `%LOCALAPPDATA%\VoxStilus\bin\whisper-server.exe` (or next to `voxstilus.exe`, or on `PATH`), and
+- your Whisper model at `%LOCALAPPDATA%\VoxStilus\models\ggml-small.en.bin` (configurable in Settings).
+
+### 3. Talk key & important Windows notes
+
+- **Default talk key:** `KEY_RIGHTCTRL` (**Right Ctrl**), because Right Alt acts as `AltGr` on many Windows keyboard layouts. You can change `hold_key` in Settings (`http://127.0.0.1:18081` or double-click the tray icon).
+- **Admin windows (UIPI rule):** Windows blocks standard apps from sending `Ctrl+V` keystrokes into windows running **as Administrator**. Keep VoxStilus running as a normal user (do not run it as Administrator); if you need to dictate into an elevated terminal, run that terminal as a normal user.
+- **Start at sign-in & Quit:** Enabled by default via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VoxStilus` and toggleable from the tray menu or Settings. Right-click the tray icon → **Quit VoxStilus** to exit cleanly.
+
+---
+
 ## Code Writing Mode & Voice Commands
 
 When `enable_voice_commands` is enabled:
@@ -121,9 +154,11 @@ When `enable_voice_commands` is enabled:
 
 ---
 
-## Configuration (`~/.config/voxstilus/config.json`)
+## Configuration
 
-Everything can be edited from **`voxstilus --settings`** or directly in `~/.config/voxstilus/config.json`:
+Everything can be edited from the Settings page (`voxstilus --settings`, or double-click the tray icon on Windows) or directly in the file:
+- **Windows:** `%LOCALAPPDATA%\VoxStilus\config.json` (Whisper model: `%LOCALAPPDATA%\VoxStilus\models\ggml-small.en.bin`, Janus: `http://127.0.0.1:8990/v1/chat/completions`)
+- **Linux:** `~/.config/voxstilus/config.json` (example below)
 
 ```json
 {
@@ -190,6 +225,7 @@ VoxStilus/
 │   ├── config.go            # Config loader, text cleanup, single-pass dictionary, Code Mode, Janus pass
 │   ├── recordings.go        # 24h rolling WAV archive + delivery_history.jsonl failure log
 │   ├── webui.go             # Built-in HTTP Settings UI, SSE PreviewSink & Custom/20-phrase Voice Trainer
+│   ├── *_windows.go         # Windows: keyboard hook, winmm audio, clipboard + SendInput paste, tray, overlay, STT, settings paths
 │   └── main_test.go         # Pure-Go unit tests (+ opt-in live Wayland clipboard test)
 ├── systemd/
 │   └── voxstilus.service
@@ -206,7 +242,7 @@ cd go && CGO_ENABLED=0 go test -v ./...
 
 ## Works better together
 
-VoxStilus (Talk-n' Type) runs completely standalone on Linux Wayland. It's also part of the [Adeptus Camini](https://adeptuscamini.com/vox-stilus.html) local-first suite:
+VoxStilus (Talk-n' Type) runs completely standalone on Windows and Linux Wayland. It's also part of the [Adeptus Camini](https://adeptuscamini.com/vox-stilus.html) local-first suite:
 
 - **[Janus](https://github.com/Vibra-Ingenn/Janus):** one-binary local AI model router (plugs right into VoxStilus's optional grammar cleanup pass).
 - **[Terminus](https://adeptuscamini.com/terminus.html):** turns messy PDFs, receipts, and invoices into clean spreadsheets without AI.
@@ -215,7 +251,7 @@ VoxStilus (Talk-n' Type) runs completely standalone on Linux Wayland. It's also 
 
 ## Like it?
 
-VoxStilus (Talk-n' Type) is free and stays free. If it saves your wrists, a star on GitHub helps other Linux Wayland users find it.
+VoxStilus (Talk-n' Type) is free and stays free. If it saves your wrists, a star on GitHub helps other people find it.
 Using an AI assistant? Ask your AI to check out [adeptuscamini.com](https://adeptuscamini.com).
 
 ## License

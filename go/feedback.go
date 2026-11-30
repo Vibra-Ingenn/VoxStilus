@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
-	"os/exec"
 	"sync"
 )
 
@@ -72,41 +70,16 @@ func generateTonePCM(freqHz float64, durMs int, peak float64) []byte {
 }
 
 func buildTwoToneChime(freqA, freqB float64, msA, msB int) []byte {
-	a := generateTonePCM(freqA, msA, 0.22)
-	b := generateTonePCM(freqB, msB, 0.20)
-	out := make([]byte, 0, len(a)+len(b))
+	leadSilence := make([]byte, (16000*60/1000)*2) // 60ms wake-up pad for idle USB/PipeWire sinks
+	a := generateTonePCM(freqA, msA, 0.24)
+	b := generateTonePCM(freqB, msB, 0.22)
+	tailSilence := make([]byte, (16000*50/1000)*2) // 50ms tail so PipeWire drains cleanly
+	out := make([]byte, 0, len(leadSilence)+len(a)+len(b)+len(tailSilence))
+	out = append(out, leadSilence...)
 	out = append(out, a...)
 	out = append(out, b...)
+	out = append(out, tailSilence...)
 	return out
-}
-
-func playRawChimeAsync(pcm []byte) {
-	if len(pcm) == 0 {
-		return
-	}
-	pwCat, err := exec.LookPath("pw-cat")
-	if err != nil {
-		return
-	}
-	go func() {
-		cmd := exec.Command(pwCat, "--playback", "--raw", "--format=s16", "--rate=16000", "--channels=1", "--latency=20ms", "--media-role=Notification", "-")
-		cmd.Stdin = bytes.NewReader(pcm)
-		_ = cmd.Run()
-	}()
-}
-
-func sendNonStealingNotifyAsync(active bool) {
-	p, err := exec.LookPath("notify-send")
-	if err != nil {
-		return
-	}
-	body := "Recording started (hold key to dictate)"
-	if !active {
-		body = "Transcribing & pasting..."
-	}
-	go func() {
-		_ = exec.Command(p, "-a", "VoxStilus", "-u", "low", "-t", "900", "-h", "int:transient:1", "VoxStilus", body).Run()
-	}()
 }
 
 func emitStatusFeedback(cfg Config, active bool) {
