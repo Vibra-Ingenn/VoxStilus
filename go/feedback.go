@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"log"
 	"math"
 	"os/exec"
+	"strings"
 	"sync"
 )
 
@@ -72,26 +74,61 @@ func generateTonePCM(freqHz float64, durMs int, peak float64) []byte {
 }
 
 func buildTwoToneChime(freqA, freqB float64, msA, msB int) []byte {
-	a := generateTonePCM(freqA, msA, 0.22)
-	b := generateTonePCM(freqB, msB, 0.20)
-	out := make([]byte, 0, len(a)+len(b))
+	leadSilence := make([]byte, (16000*60/1000)*2) // 60ms wake-up pad for idle USB/PipeWire sinks
+	a := generateTonePCM(freqA, msA, 0.24)
+	b := generateTonePCM(freqB, msB, 0.22)
+	tailSilence := make([]byte, (16000*50/1000)*2) // 50ms tail so PipeWire drains cleanly
+	out := make([]byte, 0, len(leadSilence)+len(a)+len(b)+len(tailSilence))
+	out = append(out, leadSilence...)
 	out = append(out, a...)
 	out = append(out, b...)
+	out = append(out, tailSilence...)
 	return out
 }
+
+var chimeLogOnce sync.Once
 
 func playRawChimeAsync(pcm []byte) {
 	if len(pcm) == 0 {
 		return
 	}
+	// Prefer paplay with an explicit client name & 100% stream volume so WirePlumber's
+	// saved pw-cat/Notification stream-restore levels (e.g. 0.000512 after ducking) never silence it.
+	if paplay, err := exec.LookPath("paplay"); err == nil {
+		go func() {
+			cmd := exec.Command(paplay, "--raw", "--format=s16le", "--rate=16000", "--channels=1", "--client-name=voxstilus-chime", "--volume=65536")
+			cmd.Stdin = bytes.NewReader(pcm)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				log.Printf("[AUDIO] paplay chime failed (%v): %s", err, strings.TrimSpace(stderr.String()))
+				return
+			}
+			chimeLogOnce.Do(func() {
+				log.Printf("[AUDIO] start/stop chime played via paplay (voxstilus-chime)")
+			})
+		}()
+		return
+	}
 	pwCat, err := exec.LookPath("pw-cat")
 	if err != nil {
+		chimeLogOnce.Do(func() {
+			log.Printf("[AUDIO] chime disabled: neither paplay nor pw-cat found in PATH (%v)", err)
+		})
 		return
 	}
 	go func() {
-		cmd := exec.Command(pwCat, "--playback", "--raw", "--format=s16", "--rate=16000", "--channels=1", "--latency=20ms", "--media-role=Notification", "-")
+		cmd := exec.Command(pwCat, "--playback", "--raw", "--format=s16", "--rate=16000", "--channels=1", "--latency=20ms", "--volume=1.0", "-")
 		cmd.Stdin = bytes.NewReader(pcm)
-		_ = cmd.Run()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			log.Printf("[AUDIO] pw-cat chime failed (%v): %s", err, strings.TrimSpace(stderr.String()))
+			return
+		}
+		chimeLogOnce.Do(func() {
+			log.Printf("[AUDIO] start/stop chime played via pw-cat")
+		})
 	}()
 }
 
@@ -106,6 +143,17 @@ func sendNonStealingNotifyAsync(active bool) {
 	}
 	go func() {
 		_ = exec.Command(p, "-a", "VoxStilus", "-u", "low", "-t", "900", "-h", "int:transient:1", "VoxStilus", body).Run()
+	}()
+}
+
+func sendLearnedNotifyAsync(oldWord, newWord string) {
+	p, err := exec.LookPath("notify-send")
+	if err != nil {
+		return
+	}
+	body := "Learned: \"" + oldWord + "\" -> \"" + newWord + "\""
+	go func() {
+		_ = exec.Command(p, "-a", "VoxStilus", "-u", "low", "-t", "2500", "-h", "int:transient:1", "VoxStilus", body).Run()
 	}()
 }
 

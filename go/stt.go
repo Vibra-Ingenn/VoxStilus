@@ -126,6 +126,9 @@ func ensureWhisperServer(cfg Config) error {
 		"-t", "8",
 		"-nt",
 		"-sns",
+		"-et", "2.40",
+		"-lpt", "-1.00",
+		"-nth", "0.60",
 	}
 	if strings.TrimSpace(cfg.CustomWordsPrompt) != "" {
 		args = append(args, "--prompt", strings.TrimSpace(cfg.CustomWordsPrompt))
@@ -186,6 +189,77 @@ func prewarmSTT(cfg Config) {
 	if err := ensureWhisperServer(cfg); err != nil {
 		log.Printf("[STT] prewarm note: %v", err)
 	}
+}
+
+const (
+	sttPCMBytesPerSec = 32000 // 16kHz 16-bit mono
+	sttMaxChunkBytes  = 25 * sttPCMBytesPerSec
+	sttMinSplitBytes  = 18 * sttPCMBytesPerSec
+	sttSplitWinBytes  = 3200 // 100ms RMS window
+	sttSplitStepBytes = 1600 // 50ms search step
+)
+
+// splitPCMForSTT splits 16kHz s16le mono PCM longer than 25s at the quietest 100ms pause
+// between 18s and 25s so no chunk crosses Whisper's 30-second single-window boundary.
+func splitPCMForSTT(pcm []byte) [][]byte {
+	n := len(pcm) &^ 1
+	if n < 2 {
+		return nil
+	}
+	pcm = pcm[:n]
+	if len(pcm) <= sttMaxChunkBytes {
+		return [][]byte{pcm}
+	}
+
+	var chunks [][]byte
+	for len(pcm) > sttMaxChunkBytes {
+		splitAt := sttMaxChunkBytes
+		bestRMS := 2.0
+		maxStart := sttMaxChunkBytes - sttSplitWinBytes
+		for pos := sttMinSplitBytes; pos <= maxStart; pos += sttSplitStepBytes {
+			rms := pcmRMS(pcm[pos : pos+sttSplitWinBytes])
+			if rms < bestRMS {
+				bestRMS = rms
+				splitAt = (pos + sttSplitWinBytes/2) &^ 1
+			}
+		}
+		if splitAt < 2 {
+			splitAt = sttMaxChunkBytes
+		}
+		chunks = append(chunks, pcm[:splitAt])
+		pcm = pcm[splitAt:]
+	}
+	if len(pcm) >= 2 {
+		chunks = append(chunks, pcm)
+	}
+	return chunks
+}
+
+// transcribePCM transcribes raw 16kHz s16le mono PCM, automatically chunking audio >25s on pauses.
+func transcribePCM(pcm []byte, cfg Config) (string, error) {
+	chunks := splitPCMForSTT(pcm)
+	if len(chunks) == 0 {
+		return "", nil
+	}
+	if len(chunks) == 1 {
+		return transcribeWAV(encodeWAV(chunks[0]), cfg)
+	}
+
+	parts := make([]string, 0, len(chunks))
+	for _, chunk := range chunks {
+		if len(chunk) < sttSplitWinBytes {
+			continue
+		}
+		text, err := transcribeWAV(encodeWAV(chunk), cfg)
+		if err != nil {
+			return "", err
+		}
+		text = strings.TrimSpace(text)
+		if text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, " "), nil
 }
 
 // transcribeWAV sends WAV audio to an OpenAI-compatible STT endpoint (e.g. native CUDA whisper-server / Janus),
@@ -266,7 +340,7 @@ func transcribeCLI(cliPath string, wav []byte, modelPath string) (string, error)
 	}
 	_ = tmp.Close()
 
-	out, err := exec.Command(cliPath, "-m", modelPath, "-f", tmpName, "--no-timestamps", "-nt").Output()
+	out, err := exec.Command(cliPath, "-m", modelPath, "-f", tmpName, "--no-timestamps", "-nt", "-sns", "-et", "2.40", "-lpt", "-1.00", "-nth", "0.60").Output()
 	if err != nil {
 		return "", fmt.Errorf("whisper-cli failed: %w", err)
 	}

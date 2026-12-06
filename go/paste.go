@@ -30,6 +30,14 @@ var terminalKeywords = []string{
 	"tilix",
 	"ptyxis",
 	"rio",
+	"kgx",
+	"gnome-console",
+	"gnome-terminal",
+	"xfce4-terminal",
+	"mate-terminal",
+	"blackbox",
+	"warp",
+	"contour",
 }
 
 func isTerminalAppID(appID string) bool {
@@ -79,60 +87,112 @@ func parseCosmicActiveAppID(debugLog string) string {
 	return ""
 }
 
+func niriFocusedAppID() (string, bool) {
+	if os.Getenv("NIRI_SOCKET") == "" && !strings.Contains(strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP")), "niri") {
+		return "", false
+	}
+	niriPath, err := exec.LookPath("niri")
+	if err != nil {
+		return "", false
+	}
+	tryQuery := func(sock string) (string, bool) {
+		cmd := exec.Command(niriPath, "msg", "-j", "focused-window")
+		if sock != "" {
+			cmd.Env = append(os.Environ(), "NIRI_SOCKET="+sock)
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			return "", false
+		}
+		var win struct {
+			AppID string `json:"app_id"`
+		}
+		_ = json.Unmarshal(out, &win)
+		return win.AppID, true
+	}
+	if appID, ok := tryQuery(os.Getenv("NIRI_SOCKET")); ok {
+		return appID, true
+	}
+	// NIRI_SOCKET may be stale after compositor restart; discover newest live socket.
+	rt := os.Getenv("XDG_RUNTIME_DIR")
+	if rt == "" {
+		rt = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	matches, _ := filepath.Glob(filepath.Join(rt, "niri.*.sock"))
+	var newest string
+	var newestMod time.Time
+	for _, m := range matches {
+		if info, err := os.Stat(m); err == nil {
+			if newest == "" || info.ModTime().After(newestMod) {
+				newest = m
+				newestMod = info.ModTime()
+			}
+		}
+	}
+	if newest != "" {
+		if appID, ok := tryQuery(newest); ok {
+			_ = os.Setenv("NIRI_SOCKET", newest)
+			return appID, true
+		}
+	}
+	return "", false
+}
+
 func focusedAppID() string {
 	// 1. Niri compositor (when NIRI_SOCKET is active or niri msg succeeds)
-	if os.Getenv("NIRI_SOCKET") != "" || strings.EqualFold(os.Getenv("XDG_CURRENT_DESKTOP"), "niri") {
-		if niriPath, err := exec.LookPath("niri"); err == nil {
-			if out, err := exec.Command(niriPath, "msg", "-j", "focused-window").Output(); err == nil {
-				var win struct {
-					AppID string `json:"app_id"`
-				}
-				if json.Unmarshal(out, &win) == nil && win.AppID != "" {
-					return win.AppID
-				}
-			}
-		}
+	if appID, handled := niriFocusedAppID(); handled {
+		return appID
 	}
 
-	// 2. COSMIC compositor (via cosmic-toplevel + WAYLAND_DEBUG zcosmic_toplevel_info_v1 inspection)
-	const cosmicToplevelBin = "/usr/lib/pop-launcher/plugins/cosmic_toplevel/cosmic-toplevel"
-	if _, err := os.Stat(cosmicToplevelBin); err == nil {
-		cmd := exec.Command(cosmicToplevelBin)
-		cmd.Env = append(os.Environ(), "WAYLAND_DEBUG=1")
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		if stdin, err := cmd.StdinPipe(); err == nil {
-			if err := cmd.Start(); err == nil {
-				time.Sleep(35 * time.Millisecond)
-				_, _ = io.WriteString(stdin, "{\"Search\":\"\"}\n")
-				time.Sleep(35 * time.Millisecond)
-				_, _ = io.WriteString(stdin, "\"Exit\"\n")
-				_ = stdin.Close()
-				done := make(chan error, 1)
-				go func() { done <- cmd.Wait() }()
-				select {
-				case <-done:
-				case <-time.After(150 * time.Millisecond):
-					if cmd.Process != nil {
-						_ = cmd.Process.Kill()
+	// 2. Hyprland compositor
+	if os.Getenv("HYPRLAND_INSTANCE_SIGNATURE") != "" || strings.Contains(strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP")), "hyprland") {
+		if hyprPath, err := exec.LookPath("hyprctl"); err == nil {
+			if out, err := exec.Command(hyprPath, "activewindow", "-j").Output(); err == nil {
+				var win struct {
+					Class        string `json:"class"`
+					InitialClass string `json:"initialClass"`
+				}
+				if json.Unmarshal(out, &win) == nil {
+					if win.Class != "" {
+						return win.Class
+					}
+					if win.InitialClass != "" {
+						return win.InitialClass
 					}
 				}
-				if appID := parseCosmicActiveAppID(out.String()); appID != "" {
-					return appID
-				}
 			}
 		}
 	}
 
-	// 3. Fallback Niri check even if XDG_CURRENT_DESKTOP wasn't set to niri
-	if niriPath, err := exec.LookPath("niri"); err == nil && os.Getenv("NIRI_SOCKET") != "" {
-		if out, err := exec.Command(niriPath, "msg", "-j", "focused-window").Output(); err == nil {
-			var win struct {
-				AppID string `json:"app_id"`
-			}
-			if json.Unmarshal(out, &win) == nil && win.AppID != "" {
-				return win.AppID
+	// 3. COSMIC compositor (via cosmic-toplevel + WAYLAND_DEBUG zcosmic_toplevel_info_v1 inspection)
+	if strings.Contains(strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP")), "cosmic") {
+		const cosmicToplevelBin = "/usr/lib/pop-launcher/plugins/cosmic_toplevel/cosmic-toplevel"
+		if _, err := os.Stat(cosmicToplevelBin); err == nil {
+			cmd := exec.Command(cosmicToplevelBin)
+			cmd.Env = append(os.Environ(), "WAYLAND_DEBUG=1")
+			var out bytes.Buffer
+			cmd.Stdout = &out
+			cmd.Stderr = &out
+			if stdin, err := cmd.StdinPipe(); err == nil {
+				if err := cmd.Start(); err == nil {
+					time.Sleep(35 * time.Millisecond)
+					_, _ = io.WriteString(stdin, "{\"Search\":\"\"}\n")
+					time.Sleep(35 * time.Millisecond)
+					_, _ = io.WriteString(stdin, "\"Exit\"\n")
+					_ = stdin.Close()
+					done := make(chan error, 1)
+					go func() { done <- cmd.Wait() }()
+					select {
+					case <-done:
+					case <-time.After(150 * time.Millisecond):
+						if cmd.Process != nil {
+							_ = cmd.Process.Kill()
+						}
+					}
+					if appID := parseCosmicActiveAppID(out.String()); appID != "" {
+						return appID
+					}
+				}
 			}
 		}
 	}
@@ -189,9 +249,34 @@ func ydotoolCmd(ydoPath string, args ...string) *exec.Cmd {
 }
 
 var (
-	pasteMu sync.Mutex
-	clipGen atomic.Uint64
+	pasteMu        sync.Mutex
+	clipGen        atomic.Uint64
+	stashMu        sync.Mutex
+	stashedClip    []ClipboardEntry
+	hasStashedClip bool
 )
+
+func cloneClipEntries(in []ClipboardEntry) []ClipboardEntry {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ClipboardEntry, len(in))
+	for i, e := range in {
+		out[i] = ClipboardEntry{Mime: e.Mime, Data: append([]byte(nil), e.Data...)}
+	}
+	return out
+}
+
+func pickPlainTextEntry(entries []ClipboardEntry) ([]byte, bool) {
+	for _, want := range []string{"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"} {
+		for _, e := range entries {
+			if e.Mime == want {
+				return e.Data, true
+			}
+		}
+	}
+	return nil, false
+}
 
 func cancelPendingClipboardRestore() {
 	clipGen.Add(1)
@@ -275,7 +360,7 @@ func atomicPaste(text string) error {
 
 // atomicPasteWithPreserve snapshots the user's current Wayland CLIPBOARD selection,
 // sets & flushes the transcribed text cleanly over Wayland data-control (or wl-copy fallback),
-// emits a single /dev/uinput paste keystroke, and restores the saved clipboard after ~220ms.
+// emits a single /dev/uinput paste keystroke, and restores the saved clipboard once the target reads it.
 func atomicPasteWithPreserve(text string, preserve bool) error {
 	if text == "" {
 		return nil
@@ -287,9 +372,9 @@ func atomicPasteWithPreserve(text string, preserve bool) error {
 
 	myGen := clipGen.Add(1)
 
-	// Rule 3: allow Wayland compositor focus to settle on the target input box,
-	// and detect terminal focus BEFORE writing clipboard so there is zero delay before Ctrl+V.
-	time.Sleep(50 * time.Millisecond)
+	// Allow Wayland compositor focus to settle on the target input box,
+	// and detect terminal focus BEFORE writing clipboard so there is minimal delay before Ctrl+V.
+	time.Sleep(25 * time.Millisecond)
 	terminal := isTerminalFocused()
 
 	var saved []ClipboardEntry
@@ -297,14 +382,36 @@ func atomicPasteWithPreserve(text string, preserve bool) error {
 	usedWaylandProto := false
 
 	if preserve {
-		if snap, err := globalClipboard.Snapshot(); err != nil {
-			log.Printf("[CLIPBOARD] snapshot note: %v", err)
+		stashMu.Lock()
+		reusable := hasStashedClip && globalClipboard.IsOwnTemporarySelection()
+		if reusable {
+			saved = cloneClipEntries(stashedClip)
+			stashMu.Unlock()
 		} else {
-			saved = snap
+			stashMu.Unlock()
+			if snap, err := globalClipboard.Snapshot(); err != nil {
+				log.Printf("[CLIPBOARD] snapshot note: %v", err)
+			} else {
+				saved = snap
+				stashMu.Lock()
+				if len(snap) > 0 {
+					stashedClip = cloneClipEntries(snap)
+					hasStashedClip = true
+				} else {
+					stashedClip = nil
+					hasStashedClip = false
+				}
+				stashMu.Unlock()
+			}
 		}
 	}
 
-	if srcID, err := globalClipboard.SetText(text); err == nil {
+	srcID, err := globalClipboard.SetTemporaryText(text)
+	if err != nil {
+		// Retry once in case the compositor socket closed and needed reconnect.
+		srcID, err = globalClipboard.SetTemporaryText(text)
+	}
+	if err == nil {
 		tempSrcID = srcID
 		usedWaylandProto = true
 	} else {
@@ -317,30 +424,76 @@ func atomicPasteWithPreserve(text string, preserve bool) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	if usedWaylandProto {
+		// Give compositor, clipboard managers, and xwayland-satellite time to process the selection
+		// before arming consumption and firing /dev/uinput Ctrl+V.
+		time.Sleep(25 * time.Millisecond)
+		if globalClipboard.WasCancelled(tempSrcID) {
+			if retryID, retryErr := globalClipboard.SetTemporaryText(text); retryErr == nil {
+				tempSrcID = retryID
+				time.Sleep(15 * time.Millisecond)
+			}
+		}
+		globalClipboard.ArmConsumption(tempSrcID)
+	}
+
 	if err := emitPasteKeystroke(terminal); err != nil {
 		return err
 	}
 
-	if preserve && len(saved) > 0 && usedWaylandProto {
-		go func(gen uint64, src uint32, prev []ClipboardEntry) {
-			consumed := globalClipboard.WaitConsumed(src, 900*time.Millisecond)
-			if consumed {
-				// Allow multi-request apps / XWayland bridges to finish reading before restoring.
-				time.Sleep(250 * time.Millisecond)
-			} else {
-				log.Printf("[CLIPBOARD] target did not read src=%d within 900ms; restoring previous clipboard", src)
-			}
-			if clipGen.Load() != gen {
-				return
-			}
-			if globalClipboard.WasCancelled(src) {
-				// User or another app replaced clipboard during the paste window; do not overwrite it.
-				return
-			}
-			if _, err := globalClipboard.SetEntries(prev); err != nil {
-				log.Printf("[CLIPBOARD] restore failed: %v", err)
-			}
-		}(myGen, tempSrcID, saved)
+	if preserve && len(saved) > 0 {
+		if usedWaylandProto {
+			go func(gen uint64, src uint32, prev []ClipboardEntry) {
+				consumed := globalClipboard.WaitConsumedAndSettled(src, 2500*time.Millisecond, 350*time.Millisecond, 1500*time.Millisecond)
+				if !consumed {
+					log.Printf("[CLIPBOARD] target did not read src=%d within 2.5s; restoring previous clipboard", src)
+				}
+				if clipGen.Load() != gen {
+					return
+				}
+				if globalClipboard.WasCancelled(src) {
+					// User or another app replaced clipboard during the paste window; do not overwrite it.
+					stashMu.Lock()
+					if clipGen.Load() == gen {
+						stashedClip = nil
+						hasStashedClip = false
+					}
+					stashMu.Unlock()
+					return
+				}
+				if _, err := globalClipboard.SetEntries(prev); err != nil {
+					log.Printf("[CLIPBOARD] restore failed: %v", err)
+				} else {
+					stashMu.Lock()
+					if clipGen.Load() == gen {
+						stashedClip = nil
+						hasStashedClip = false
+					}
+					stashMu.Unlock()
+				}
+			}(myGen, tempSrcID, saved)
+		} else {
+			go func(gen uint64, prev []ClipboardEntry) {
+				time.Sleep(1500 * time.Millisecond)
+				if clipGen.Load() != gen {
+					return
+				}
+				if plain, ok := pickPlainTextEntry(prev); ok {
+					restoreCmd := exec.Command("wl-copy")
+					restoreCmd.Stdin = bytes.NewReader(plain)
+					if err := restoreCmd.Run(); err != nil {
+						log.Printf("[CLIPBOARD] wl-copy restore failed: %v", err)
+						return
+					}
+				}
+				stashMu.Lock()
+				if clipGen.Load() == gen {
+					stashedClip = nil
+					hasStashedClip = false
+				}
+				stashMu.Unlock()
+			}(myGen, saved)
+		}
 	}
 	return nil
 }

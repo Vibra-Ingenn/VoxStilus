@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const minSpeechPCMBytes = 16000 // ~0.50s at 16kHz 16-bit mono
+
 func main() {
 	for _, arg := range os.Args[1:] {
 		switch arg {
@@ -43,12 +45,15 @@ func main() {
 	}()
 
 	recorder := &AudioRecorder{}
-	ducker := NewVolumeDucker(0.40)
+	ducker := NewVolumeDucker(0.08)
 
 	var sessionMu sync.Mutex
 	var recording bool
 	var sessionStart time.Time
 	var lastCommittedRunes int
+	var lastCommittedText string
+	var lastCommittedApp string
+	var lastCommittedAt time.Time
 	var liveTranscriptBuf strings.Builder
 	liveTranscriptBuf.Grow(4096)
 	var stopPreview chan struct{}
@@ -94,11 +99,19 @@ func main() {
 					return
 				case <-ticker.C:
 					snap := recorder.Snapshot()
-					if len(snap) < 8000 {
+					if len(snap) < minSpeechPCMBytes {
 						continue
 					}
-					raw, err := transcribeWAV(encodeWAV(snap), curCfg)
+					snapRMS := pcmRMS(snap)
+					if snapRMS < curCfg.MicSilenceThreshold {
+						continue
+					}
+					raw, err := transcribePCM(snap, curCfg)
 					if err != nil {
+						continue
+					}
+					snapDur := float64(len(snap)) / 32000.0
+					if isShortOrSilentJunk(raw, snapDur, snapRMS, curCfg.CustomWordsPrompt) {
 						continue
 					}
 					preview := processText(raw, curCfg)
@@ -149,17 +162,28 @@ func main() {
 		}
 		emitPreviewState("transcribing", "")
 
-		if len(pcm) < 3200 { // < 100ms
+		if len(pcm) < minSpeechPCMBytes { // < 0.50s
 			emitPreviewState("idle", "")
-			log.Printf("[IDLE] too short (%d bytes)", len(pcm))
+			log.Printf("[IDLE] too short (%d bytes, %.2fs < 0.50s)", len(pcm), float64(len(pcm))/32000.0)
+			return
+		}
+		rms := pcmRMS(pcm)
+		if rms < curCfg.MicSilenceThreshold {
+			emitPreviewState("idle", "")
+			log.Printf("[IDLE] silence (rms=%.5f < %.5f)", rms, curCfg.MicSilenceThreshold)
 			return
 		}
 
-		log.Printf("[TRANSCRIBING] %d bytes PCM...", len(pcm))
-		rawText, err := transcribeWAV(encodeWAV(pcm), curCfg)
+		log.Printf("[TRANSCRIBING] %d bytes PCM (rms=%.4f)...", len(pcm), rms)
+		rawText, err := transcribePCM(pcm, curCfg)
 		if err != nil {
 			emitPreviewState("idle", "")
 			log.Printf("[ERROR] STT failed: %v", err)
+			return
+		}
+		if isShortOrSilentJunk(rawText, durSec, rms, curCfg.CustomWordsPrompt) {
+			emitPreviewState("idle", "")
+			log.Printf("[IDLE] ignored short/silent junk %q (dur=%.2fs rms=%.5f)", rawText, durSec, rms)
 			return
 		}
 
@@ -170,6 +194,7 @@ func main() {
 				} else {
 					sessionMu.Lock()
 					lastCommittedRunes = 0
+					lastCommittedText = ""
 					sessionMu.Unlock()
 				}
 			}
@@ -184,19 +209,37 @@ func main() {
 			return
 		}
 
+		curApp := focusedAppID()
+		brokeCtx := consumeUserBrokeContext()
+		sessionMu.Lock()
+		prevText := lastCommittedText
+		prevApp := lastCommittedApp
+		prevAt := lastCommittedAt
+		sessionMu.Unlock()
+
+		pasteText := finalText
+		if prevText != "" && time.Since(prevAt) <= 90*time.Second &&
+			(curApp == "" || prevApp == "" || curApp == prevApp) &&
+			!brokeCtx {
+			pasteText = formatConsecutivePaste(prevText, finalText)
+		}
+
 		sessionMu.Lock()
 		liveTranscriptBuf.Reset()
 		liveTranscriptBuf.WriteString(finalText)
 		sessionMu.Unlock()
 
 		emitPreviewState("idle", finalText)
-		log.Printf("[PASTING] %q", finalText)
-		if err := atomicPasteWithPreserve(finalText, curCfg.PreserveClipboard); err != nil {
+		log.Printf("[PASTING] %q", pasteText)
+		if err := atomicPasteWithPreserve(pasteText, curCfg.PreserveClipboard); err != nil {
 			log.Printf("[ERROR] paste failed: %v", err)
-			appendDeliveryFailure(finalText, "PASTE_FAIL")
+			appendDeliveryFailure(pasteText, "PASTE_FAIL")
 		} else {
 			sessionMu.Lock()
-			lastCommittedRunes = len([]rune(finalText))
+			lastCommittedRunes = len([]rune(pasteText))
+			lastCommittedText = finalText
+			lastCommittedApp = curApp
+			lastCommittedAt = time.Now()
 			sessionMu.Unlock()
 			globalEditTracker.OnCommit(finalText)
 		}

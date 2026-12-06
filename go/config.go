@@ -43,7 +43,16 @@ func configFilePath() string {
 		home, _ := os.UserHomeDir()
 		base = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "talk-to-type", "config.json")
+	newPath := filepath.Join(base, "voxstilus", "config.json")
+	if _, err := os.Stat(newPath); os.IsNotExist(err) {
+		legacyPath := filepath.Join(base, "talk-to-type", "config.json")
+		if data, readErr := os.ReadFile(legacyPath); readErr == nil {
+			if mkErr := os.MkdirAll(filepath.Dir(newPath), 0o755); mkErr == nil {
+				_ = os.WriteFile(newPath, data, 0o644)
+			}
+		}
+	}
+	return newPath
 }
 
 func defaultWhisperModelPath() string {
@@ -61,7 +70,7 @@ func defaultConfig() Config {
 		PreserveClipboard:       true,
 		RemoveFillerWords:       true,
 		EnableVoiceCommands:     true,
-		CustomWordsPrompt:       "Adeptus Camini, adeptuscamini.com, Vibe Engine, Vibra-Ingenn, Janus, Terminus, Vox Vena, Vibecut, Composer, Cursor, Antigravity, Gemini, Claude, Grokbot, Kvantum, KDE Plasma, CachyOS, Gravity, Capricorn, WordPress, recipe.",
+		CustomWordsPrompt:       "Paul talks about Antigravity, Orchestrator, Claude, Composer, Grok, Neon, Hydrogen, Carbon, Janus, Terminus, Triarii and Vibe Engine on CachyOS.",
 		CustomDictionary:        map[string]string{},
 		VoiceSnippets:           map[string]string{},
 		STTEndpoint:             os.Getenv("VOXSTILUS_STT_URL"),
@@ -127,7 +136,145 @@ var (
 	scratchThatRe = regexp.MustCompile(`(?i)^\s*(?:scratch that|undo that|undo last|delete last sentence)[.!?]*\s*$`)
 	pronounIRe    = regexp.MustCompile(`(?i)\bi(?:'(?:m|ll|ve|d))?\b`)
 	codeCaseRe    = regexp.MustCompile(`(?i)\b(camel|snake|pascal|kebab|const)\s+case\s+([A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,5})`)
+	hallucinationRe        = regexp.MustCompile(`(?i)^(?:thanks?(?:\s+you)?(?:\s+for\s+(?:watching|listening))?|(?:subtitles|subs|transcribed)\s+by.*|amara\.org|you|bye)$`)
+	leadingHallucinationRe = regexp.MustCompile(`(?i)^\s*(?:thanks?(?:\s+you)?\s+for\s+(?:watching|listening)|(?:subtitles|subs|transcribed)\s+by[^\n]*)[.!?\s]*\n+`)
+	promptWordTokenRe      = regexp.MustCompile(`[A-Za-z0-9']+`)
 )
+
+func cleanTranscriptForCheck(raw string) string {
+	cleaned := strings.TrimSpace(soundTagRe.ReplaceAllString(raw, " "))
+	cleaned = strings.Trim(cleaned, ".,!?;:\"'`~- ")
+	return multiSpaceRe.ReplaceAllString(cleaned, " ")
+}
+
+func isPromptEchoOrRepeat(cleaned, customPrompt string) bool {
+	tokens := promptWordTokenRe.FindAllString(strings.ToLower(cleaned), -1)
+	if len(tokens) == 0 {
+		return true
+	}
+	// Check if the transcript is just one word repeated (e.g. "Kvantum, Kvantum, Kvantum").
+	if len(tokens) >= 2 {
+		allSame := true
+		for _, tok := range tokens[1:] {
+			if tok != tokens[0] {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return true
+		}
+	}
+	if strings.TrimSpace(customPrompt) == "" {
+		return false
+	}
+	promptSet := make(map[string]struct{})
+	for _, tok := range promptWordTokenRe.FindAllString(strings.ToLower(customPrompt), -1) {
+		promptSet[tok] = struct{}{}
+	}
+	for _, tok := range tokens {
+		if _, ok := promptSet[tok]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isDegenerateCommaLoop(cleaned string) bool {
+	parts := strings.Split(cleaned, ",")
+	var nonEmpty []string
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		if len(strings.Fields(t)) > 3 {
+			return false
+		}
+		nonEmpty = append(nonEmpty, strings.ToLower(t))
+	}
+	if len(nonEmpty) < 5 {
+		return false
+	}
+	uniqueChunks := make(map[string]struct{}, len(nonEmpty))
+	for _, item := range nonEmpty {
+		uniqueChunks[item] = struct{}{}
+	}
+	if len(uniqueChunks)*2 <= len(nonEmpty) {
+		return true
+	}
+	allWords := promptWordTokenRe.FindAllString(strings.ToLower(cleaned), -1)
+	if len(allWords) >= 6 {
+		uniqueWords := make(map[string]struct{}, len(allWords))
+		for _, w := range allWords {
+			uniqueWords[w] = struct{}{}
+		}
+		if len(uniqueWords)*2 <= len(allWords) {
+			return true
+		}
+	}
+	return false
+}
+
+// isShortOrSilentJunk drops Whisper hallucinations on short (<1.5s) or quiet clips,
+// and drops degenerate comma-list prompt leaks regardless of volume.
+func isShortOrSilentJunk(raw string, durSec, rms float64, customPrompt string) bool {
+	cleaned := cleanTranscriptForCheck(raw)
+	if cleaned == "" {
+		return true
+	}
+	if isDegenerateCommaLoop(cleaned) {
+		return true
+	}
+	if durSec < 1.5 && hallucinationRe.MatchString(cleaned) {
+		return true
+	}
+	if rms < 0.04 && hallucinationRe.MatchString(cleaned) {
+		return true
+	}
+	if (durSec < 1.5 && rms < 0.025) || rms < 0.020 {
+		if isPromptEchoOrRepeat(cleaned, customPrompt) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWhisperSilenceHallucination(raw string, rms float64) bool {
+	return isShortOrSilentJunk(raw, 2.0, rms, "")
+}
+
+func formatConsecutivePaste(prevText, newText string) string {
+	if prevText == "" || newText == "" {
+		return newText
+	}
+	prevRunes := []rune(prevText)
+	lastRune := prevRunes[len(prevRunes)-1]
+	switch lastRune {
+	case '\n', '\r', ' ', '\t', '(', '[', '{', '"', '\'':
+		return newText
+	}
+
+	newRunes := []rune(newText)
+	firstRune := newRunes[0]
+	switch firstRune {
+	case '.', ',', '!', '?', ';', ':', ')', ']', '}', '\n', '\r':
+		return newText
+	}
+
+	if lastRune == '.' || lastRune == '!' || lastRune == '?' {
+		if unicode.IsLower(firstRune) {
+			newRunes[0] = unicode.ToUpper(firstRune)
+			return " " + string(newRunes)
+		}
+		return " " + newText
+	}
+
+	if unicode.IsUpper(firstRune) {
+		return ". " + newText
+	}
+	return " " + newText
+}
 
 func isScratchCommand(raw string) bool {
 	cleaned := strings.TrimSpace(soundTagRe.ReplaceAllString(raw, " "))
@@ -296,6 +443,7 @@ func applyCustomDictionary(text string, dict map[string]string) string {
 
 func processText(raw string, cfg Config) string {
 	text := strings.TrimSpace(soundTagRe.ReplaceAllString(raw, " "))
+	text = leadingHallucinationRe.ReplaceAllString(text, "")
 	text = multiSpaceRe.ReplaceAllString(text, " ")
 	text = strings.TrimSpace(text)
 	if text == "" {

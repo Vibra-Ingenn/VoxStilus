@@ -7,10 +7,27 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
+
+var userBrokePasteContext atomic.Bool
+
+func noteUserKeyContextBreak(evCode uint16, evVal int32) {
+	if evVal != 1 {
+		return
+	}
+	switch evCode {
+	case 1, 14, 15, 28, 57, 96: // Esc, Backspace, Tab, Enter, Space, KpEnter
+		userBrokePasteContext.Store(true)
+	}
+}
+
+func consumeUserBrokeContext() bool {
+	return userBrokePasteContext.Swap(false)
+}
 
 // Linux evdev constants (64-bit input_event = 24 bytes: 16B timeval + 2B type + 2B code + 4B value).
 const (
@@ -55,6 +72,23 @@ func isVirtualDevice(eventPath string) bool {
 	name := strings.ToLower(strings.TrimSpace(string(raw)))
 	for _, kw := range []string{"voxstilus", "ydotool", "uinput", "virtual", "fake"} {
 		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPointerButtonCode(code uint16) bool {
+	switch code {
+	case 272, 273, 274, 330: // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH
+		return true
+	}
+	return false
+}
+
+func hasAnyPointerButtonCapability(f *os.File) bool {
+	for _, code := range []uint16{272, 273, 274, 330} {
+		if hasKeyCapability(f, code) {
 			return true
 		}
 	}
@@ -140,7 +174,7 @@ func (k *KeyListener) scanAndAttach(stopCh <-chan struct{}) {
 		if err != nil {
 			continue
 		}
-		if !hasKeyCapability(f, k.targetCode) {
+		if !hasKeyCapability(f, k.targetCode) && !hasAnyPointerButtonCapability(f) {
 			_ = f.Close()
 			continue
 		}
@@ -190,7 +224,15 @@ func (k *KeyListener) readLoop(path string, f *os.File, stopCh <-chan struct{}) 
 				k.handleKey(evVal)
 				continue
 			}
+			if isPointerButtonCode(evCode) {
+				if evVal == 1 && !k.isRecording() {
+					userBrokePasteContext.Store(true)
+					globalEditTracker.OnPointerClick()
+				}
+				continue
+			}
 			if !k.isRecording() {
+				noteUserKeyContextBreak(evCode, evVal)
 				globalEditTracker.OnEvdevKey(evCode, evVal)
 			}
 		}

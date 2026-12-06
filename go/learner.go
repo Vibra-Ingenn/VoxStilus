@@ -18,6 +18,10 @@ var learnerStopwords = map[string]struct{}{
 	"they": {}, "have": {}, "was": {}, "were": {}, "are": {}, "you": {}, "your": {},
 	"not": {}, "but": {}, "what": {}, "all": {}, "can": {}, "had": {}, "her": {},
 	"his": {}, "one": {}, "our": {}, "out": {}, "has": {}, "she": {}, "him": {},
+	"its": {}, "too": {}, "two": {}, "use": {}, "get": {}, "got": {}, "set": {},
+	"put": {}, "run": {}, "let": {}, "say": {}, "see": {}, "way": {}, "day": {},
+	"may": {}, "new": {}, "now": {}, "old": {}, "own": {}, "how": {}, "who": {},
+	"why": {}, "yes": {}, "did": {}, "any": {},
 }
 
 // evdev keycodes -> unshifted / shifted printable characters
@@ -128,11 +132,14 @@ func sequenceRatio(a, b string) float64 {
 }
 
 func fuzzyMatchInCommitted(committed, newWord string) string {
+	if len([]rune(newWord)) < 4 {
+		return ""
+	}
 	candidates := learnerWordRe.FindAllString(committed, -1)
 	bestWord := ""
 	bestScore := 0.0
 	for _, cand := range candidates {
-		if cand == newWord {
+		if cand == newWord || len([]rune(cand)) < 4 {
 			continue
 		}
 		score := sequenceRatio(cand, newWord)
@@ -141,23 +148,38 @@ func fuzzyMatchInCommitted(committed, newWord string) string {
 			bestWord = cand
 		}
 	}
-	if bestWord != "" && bestScore >= 0.55 {
+	if bestWord != "" && bestScore >= 0.70 {
 		return bestWord
 	}
 	return ""
 }
 
+func isPlausibleCorrection(oldWord, newWord string) bool {
+	o := strings.ToLower(strings.TrimSpace(oldWord))
+	n := strings.ToLower(strings.TrimSpace(newWord))
+	or := []rune(o)
+	nr := []rune(n)
+	if len(or) < 3 || len(nr) < 3 || o == n {
+		return false
+	}
+	if _, stop := learnerStopwords[o]; stop {
+		return false
+	}
+	if len(nr)*2 < len(or) {
+		return false
+	}
+	if sequenceRatio(o, n) >= 0.50 || or[0] == nr[0] {
+		return true
+	}
+	return false
+}
+
 func saveLearnedReplacement(oldWord, newWord string) bool {
-	if oldWord == "" || newWord == "" || oldWord == newWord {
+	if !isPlausibleCorrection(oldWord, newWord) {
 		return false
 	}
 	key := strings.ToLower(strings.TrimSpace(oldWord))
-	if key == "" {
-		return false
-	}
-	if _, stop := learnerStopwords[key]; stop {
-		return false
-	}
+	newTrim := strings.TrimSpace(newWord)
 
 	path := configFilePath()
 	doc := map[string]any{}
@@ -168,10 +190,10 @@ func saveLearnedReplacement(oldWord, newWord string) bool {
 	if dict == nil {
 		dict = map[string]any{}
 	}
-	if cur, ok := dict[key].(string); ok && cur == newWord {
+	if cur, ok := dict[key].(string); ok && cur == newTrim {
 		return false
 	}
-	dict[key] = newWord
+	dict[key] = newTrim
 	doc["custom_dictionary"] = dict
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -185,7 +207,8 @@ func saveLearnedReplacement(oldWord, newWord string) bool {
 	if err := os.WriteFile(path, encoded, 0o644); err != nil {
 		return false
 	}
-	log.Printf("[LEARNER] Auto-learned dictionary rule: %q -> %q", key, newWord)
+	log.Printf("[LEARNER] Learned: %q -> %q", key, newTrim)
+	sendLearnedNotifyAsync(key, newTrim)
 	return true
 }
 
@@ -198,6 +221,7 @@ type EditTracker struct {
 	backspaces    int
 	typed         []rune
 	shiftHeld     bool
+	pending       map[string]int
 }
 
 func NewEditTracker(onLearn func(oldWord, newWord string), window time.Duration) *EditTracker {
@@ -207,12 +231,19 @@ func NewEditTracker(onLearn func(oldWord, newWord string), window time.Duration)
 	return &EditTracker{
 		onLearn: onLearn,
 		window:  window,
+		pending: make(map[string]int),
 	}
 }
 
 var globalEditTracker = NewEditTracker(func(oldWord, newWord string) {
 	saveLearnedReplacement(oldWord, newWord)
 }, 20*time.Second)
+
+func (e *EditTracker) OnPointerClick() {
+	e.mu.Lock()
+	e.resetLocked()
+	e.mu.Unlock()
+}
 
 func (e *EditTracker) OnCommit(text string) {
 	e.mu.Lock()
@@ -248,6 +279,12 @@ func (e *EditTracker) OnEvdevKey(evCode uint16, evVal int32) (string, string, bo
 		return "", "", false
 	}
 	if evCode == evKeyEsc {
+		e.resetLocked()
+		return "", "", false
+	}
+	switch evCode {
+	case 29, 56, 97, 100, 102, 103, 104, 105, 106, 107, 108, 109, 111, 125, 126:
+		// Ctrl, Alt, Meta, Arrow keys, Home/End/PageUp/PageDown/Delete break tail-edit tracking.
 		e.resetLocked()
 		return "", "", false
 	}
@@ -300,8 +337,20 @@ func (e *EditTracker) finalizeLocked() (string, string, bool) {
 			}
 		}
 	}
-	if found && e.onLearn != nil {
+	if !found || !isPlausibleCorrection(oldW, newW) {
+		return "", "", false
+	}
+	if e.pending == nil {
+		e.pending = make(map[string]int)
+	}
+	pKey := strings.ToLower(strings.TrimSpace(oldW)) + "\x00" + strings.TrimSpace(newW)
+	e.pending[pKey]++
+	if e.pending[pKey] < 2 {
+		return "", "", false
+	}
+	delete(e.pending, pKey)
+	if e.onLearn != nil {
 		e.onLearn(oldW, newW)
 	}
-	return oldW, newW, found
+	return oldW, newW, true
 }

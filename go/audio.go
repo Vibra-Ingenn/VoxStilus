@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -265,13 +265,45 @@ func encodeWAV(pcm []byte) []byte {
 }
 
 var _ = io.EOF
-var wpctlVolRe = regexp.MustCompile(`Volume:\s*([0-9]+(?:\.[0-9]+)?)`)
+
+type duckedStream struct {
+	index   int
+	appName string
+}
+
+type pactlSinkInput struct {
+	Index      int               `json:"index"`
+	Corked     bool              `json:"corked"`
+	Mute       bool              `json:"mute"`
+	Properties map[string]string `json:"properties"`
+}
+
+func parseActivePlaybackStreams(raw []byte) []duckedStream {
+	var inputs []pactlSinkInput
+	if err := json.Unmarshal(raw, &inputs); err != nil {
+		return nil
+	}
+	var out []duckedStream
+	for _, in := range inputs {
+		if in.Corked || in.Mute {
+			continue
+		}
+		rawApp := in.Properties["application.name"]
+		app := strings.ToLower(rawApp)
+		bin := strings.ToLower(in.Properties["application.process.binary"])
+		if strings.Contains(app, "voxstilus") || strings.Contains(bin, "pw-cat") || strings.Contains(bin, "paplay") {
+			continue
+		}
+		out = append(out, duckedStream{index: in.Index, appName: rawApp})
+	}
+	return out
+}
 
 type VolumeDucker struct {
 	mu          sync.Mutex
-	savedVol    *float64
 	duckTo      float64
 	pausedMedia bool
+	streams     []duckedStream
 }
 
 func NewVolumeDucker(duckTo float64) *VolumeDucker {
@@ -297,30 +329,29 @@ func (d *VolumeDucker) Duck(enabled bool) {
 		}
 	}
 
-	if d.savedVol != nil {
+	if len(d.streams) > 0 {
 		return
 	}
-	out, err := exec.Command("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@").Output()
+	pactlPath, err := exec.LookPath("pactl")
 	if err != nil {
 		return
 	}
-	m := wpctlVolRe.FindStringSubmatch(string(out))
-	if len(m) < 2 {
+	out, err := exec.Command(pactlPath, "-f", "json", "list", "sink-inputs").Output()
+	if err != nil {
 		return
 	}
-	cur, err := strconv.ParseFloat(m[1], 64)
-	if err != nil || cur <= d.duckTo {
-		return
-	}
-	if err := exec.Command("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", fmt.Sprintf("%.2f", d.duckTo)).Run(); err == nil {
-		d.savedVol = &cur
+	for _, s := range parseActivePlaybackStreams(out) {
+		// Mute rather than changing stream volume so WirePlumber never persists a low volume (e.g. 8%) if the stream closes.
+		if exec.Command(pactlPath, "set-sink-input-mute", strconv.Itoa(s.index), "1").Run() == nil {
+			d.streams = append(d.streams, s)
+		}
 	}
 }
 
 func (d *VolumeDucker) Restore() {
 	d.mu.Lock()
-	vol := d.savedVol
-	d.savedVol = nil
+	streams := d.streams
+	d.streams = nil
 	resume := d.pausedMedia
 	d.pausedMedia = false
 	d.mu.Unlock()
@@ -330,7 +361,36 @@ func (d *VolumeDucker) Restore() {
 			_ = exec.Command(pPath, "play").Run()
 		}
 	}
-	if vol != nil {
-		_ = exec.Command("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", strings.TrimSpace(fmt.Sprintf("%.2f", *vol))).Run()
+	if len(streams) > 0 {
+		if pactlPath, err := exec.LookPath("pactl"); err == nil {
+			unmuted := make(map[int]struct{}, len(streams))
+			appNames := make(map[string]struct{}, len(streams))
+			for _, s := range streams {
+				_ = exec.Command(pactlPath, "set-sink-input-mute", strconv.Itoa(s.index), "0").Run()
+				unmuted[s.index] = struct{}{}
+				if s.appName != "" {
+					appNames[s.appName] = struct{}{}
+				}
+			}
+			// Also unmute any recreated stream from the same app (e.g. Chrome/Firefox swapping stream IDs while paused).
+			if len(appNames) > 0 {
+				if out, err := exec.Command(pactlPath, "-f", "json", "list", "sink-inputs").Output(); err == nil {
+					var inputs []pactlSinkInput
+					if json.Unmarshal(out, &inputs) == nil {
+						for _, in := range inputs {
+							if !in.Mute {
+								continue
+							}
+							if _, already := unmuted[in.Index]; already {
+								continue
+							}
+							if _, match := appNames[in.Properties["application.name"]]; match {
+								_ = exec.Command(pactlPath, "set-sink-input-mute", strconv.Itoa(in.Index), "0").Run()
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }

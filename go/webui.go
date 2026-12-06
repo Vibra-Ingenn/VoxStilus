@@ -275,7 +275,9 @@ func startWebUI(addr string) error {
 		if req.Restart {
 			go func() {
 				time.Sleep(150 * time.Millisecond)
-				_ = exec.Command("systemctl", "--user", "restart", "talk-to-type.service").Run()
+				if exec.Command("systemctl", "--user", "restart", "voxstilus.service").Run() != nil {
+					_ = exec.Command("systemctl", "--user", "restart", "talk-to-type.service").Run()
+				}
 			}()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -313,7 +315,7 @@ func startWebUI(addr string) error {
 		trainMu.Unlock()
 
 		cfg := loadConfig()
-		heard, err := transcribeWAV(encodeWAV(pcm), cfg)
+		heard, err := transcribePCM(pcm, cfg)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -348,14 +350,20 @@ func startWebUI(addr string) error {
 		if cfg.CustomDictionary == nil {
 			cfg.CustomDictionary = map[string]string{}
 		}
-		existingPrompt := []string{}
-		seen := map[string]bool{}
-		for _, p := range strings.Split(cfg.CustomWordsPrompt, ",") {
-			t := strings.TrimSpace(p)
-			if t != "" {
-				existingPrompt = append(existingPrompt, t)
-				seen[strings.ToLower(t)] = true
+		promptLower := strings.ToLower(cfg.CustomWordsPrompt)
+		var appendTerms []string
+		seenNew := map[string]bool{}
+		addPromptTerm := func(raw string) {
+			term := strings.TrimSpace(raw)
+			if term == "" {
+				return
 			}
+			low := strings.ToLower(term)
+			if strings.Contains(promptLower, low) || seenNew[low] {
+				return
+			}
+			seenNew[low] = true
+			appendTerms = append(appendTerms, term)
 		}
 		added := 0
 		for _, pair := range req.Pairs {
@@ -366,20 +374,22 @@ func startWebUI(addr string) error {
 					cfg.CustomDictionary[src] = dst
 					added++
 				}
-				if !seen[strings.ToLower(dst)] {
-					existingPrompt = append(existingPrompt, dst)
-					seen[strings.ToLower(dst)] = true
-				}
+				addPromptTerm(dst)
 			}
 		}
 		for _, rawTerm := range req.PromptTerms {
-			term := strings.TrimSpace(rawTerm)
-			if term != "" && !seen[strings.ToLower(term)] {
-				existingPrompt = append(existingPrompt, term)
-				seen[strings.ToLower(term)] = true
+			addPromptTerm(rawTerm)
+		}
+		if len(appendTerms) > 0 && len(cfg.CustomWordsPrompt) < 220 {
+			base := strings.TrimSpace(cfg.CustomWordsPrompt)
+			if base == "" {
+				cfg.CustomWordsPrompt = "Notes about " + strings.Join(appendTerms, " and ") + "."
+			} else if len(appendTerms) == 1 {
+				cfg.CustomWordsPrompt = strings.TrimRight(base, ".") + " and " + appendTerms[0] + "."
+			} else {
+				cfg.CustomWordsPrompt = strings.TrimRight(base, ".!?") + ". Also mentioning " + strings.Join(appendTerms, ", ") + "."
 			}
 		}
-		cfg.CustomWordsPrompt = strings.Join(existingPrompt, ", ")
 		if err := saveFullConfig(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -582,7 +592,7 @@ const webUIHTML = `<!doctype html>
     <input type="text" id="stt_endpoint">
     <label>Whisper Model Path (.bin)</label>
     <input type="text" id="whisper_model_path">
-    <label>Custom Words Prompt (comma-separated)</label>
+    <label>Custom Words Prompt (one short natural sentence &mdash; avoid comma lists)</label>
     <textarea id="custom_words_prompt"></textarea>
   </div>
 
