@@ -4,6 +4,8 @@
 
 # VoxStilus (Talk-n' Type): local hold-to-talk voice keyboard for Linux Wayland
 
+**Linux (Wayland) only.** Windows is not supported yet. Tested on COSMIC, Niri, and KDE Plasma Wayland.
+
 > **INIM** *(spoken word)* + **DUB-SAR** *(the scribe who inscribes it permanently)*
 
 Hold a key, talk, let go — **your finished words paste cleanly into whatever window you were in**, without stealing focus, without typing half-finished words mid-sentence, and without wiping out what you had copied to your clipboard.

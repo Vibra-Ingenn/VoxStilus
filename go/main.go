@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -12,9 +13,42 @@ import (
 
 const minSpeechPCMBytes = 16000 // ~0.50s at 16kHz 16-bit mono
 
+const version = "1.0.0"
+
+func printUsage() {
+	fmt.Fprintf(os.Stdout, `VoxStilus (Talk-n' Type) — local hold-to-talk voice keyboard for Linux (Wayland).
+
+Usage:
+  voxstilus                 Run the dictation daemon (mic, hotkey, paste, settings UI on 127.0.0.1:18081)
+  voxstilus --settings      Open the settings UI in a browser window
+  voxstilus --train         Open the settings UI on the voice-training tab
+  voxstilus --version       Print version and exit
+  voxstilus --help, -h      Show this help and exit
+
+Configuration:
+  ~/.config/voxstilus/config.json   Hold key, STT URL, dictionary, Janus cleanup, etc.
+
+Environment (optional overrides):
+  VOXSTILUS_STT_URL          Speech-to-text HTTP endpoint (OpenAI-style /v1/audio/transcriptions)
+  VOXSTILUS_WHISPER_MODEL    Local GGML model path for bundled whisper-server
+  VOXSTILUS_TERMINAL=1       Force Ctrl+Shift+V paste in terminal windows
+  XDG_CONFIG_HOME            Base directory for config (default ~/.config)
+
+Stop the daemon:
+  If started in a terminal: Ctrl+C
+  If installed via install.sh: systemctl --user stop voxstilus.service
+`)
+}
+
 func main() {
 	for _, arg := range os.Args[1:] {
 		switch arg {
+		case "--help", "-h":
+			printUsage()
+			os.Exit(0)
+		case "--version":
+			fmt.Fprintf(os.Stdout, "VoxStilus %s\n", version)
+			os.Exit(0)
 		case "--settings":
 			os.Exit(openWebUI(""))
 		case "--train":

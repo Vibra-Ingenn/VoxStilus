@@ -1,3 +1,5 @@
+release/
+
 # Compiled binary, backups & local runtime state
 go/voxstilus
 go/voxstilus.backup-*
@@ -8,3 +10,5 @@ go/.*.bak-*
 
 # Local raw working artwork (curated assets live in assets/)
 Product-Pics/
+proof_exports/
+proof_exports/
