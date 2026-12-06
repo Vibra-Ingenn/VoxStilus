@@ -70,7 +70,7 @@ func defaultConfig() Config {
 		PreserveClipboard:       true,
 		RemoveFillerWords:       true,
 		EnableVoiceCommands:     true,
-		CustomWordsPrompt:       "Paul talks about Antigravity, Orchestrator, Claude, Composer, Grok, Neon, Hydrogen, Carbon, Janus, Terminus, Triarii and Vibe Engine on CachyOS.",
+		CustomWordsPrompt:       "",
 		CustomDictionary:        map[string]string{},
 		VoiceSnippets:           map[string]string{},
 		STTEndpoint:             os.Getenv("VOXSTILUS_STT_URL"),
