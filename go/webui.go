@@ -456,87 +456,67 @@ const webUIHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>VoxStilus (Talk-n' Type)</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111112' stroke='%237170ff' stroke-width='3'/%3E%3Cpath d='M14 34h6l4-14 6 26 6-22 4 10h10' fill='none' stroke='%2300f3ff' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23111112' stroke='%23272727' stroke-width='3'/%3E%3Cpath d='M14 34h6l4-14 6 26 6-22 4 10h10' fill='none' stroke='%23f7f8f8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
-  :root { --bg:#111112; --card:#161718; --border:#272727; --accent:#7170ff; --green:#27a644; --text:#f5f6f6; --muted:#8a8f98; }
-  * { box-sizing:border-box; font-family:Inter,system-ui,sans-serif; }
-  body { margin:0; background:var(--bg); color:var(--text); padding:20px; }
+  :root {
+    --bg:#111112;
+    --bg-2:#161718;
+    --bg-hover:#232425;
+    --line:#272727;
+    --line-2:#2c2c2c;
+    --line-focus:#3a3a3a;
+    --text:#f7f8f8;
+    --text-2:#8a8f98;
+    --text-3:#62666d;
+    --ok:#27a644;
+    --warn:#f0bf00;
+    --bad:#eb5757;
+  }
+  * { box-sizing:border-box; }
+  html { color-scheme:dark; }
+  body { margin:0; background:var(--bg); color:var(--text); padding:20px; font-family:"Inter Variable",Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif; font-size:13px; line-height:1.5; letter-spacing:-0.005em; }
   .wrap { max-width:760px; margin:0 auto; }
-  .banner { position:relative; overflow:hidden; background:var(--card); border:1px solid var(--border); border-bottom:2px solid var(--accent); border-radius:10px; padding:16px; text-align:center; margin-bottom:12px; }
-  .banner.glitching::after {
-    content:""; position:absolute; inset:0; pointer-events:none;
-    background:repeating-linear-gradient(0deg, rgba(0,243,255,.06) 0 1px, transparent 1px 4px);
-    animation:banner-scan .58s steps(1,end);
-  }
-  @keyframes banner-scan {
-    0%, 100% { opacity:0; }
-    15% { opacity:.9; transform:translateY(-2px); }
-    45% { opacity:.6; transform:translateY(2px); }
-    75% { opacity:.85; transform:translateY(-1px); }
-  }
-  /* Two-layer slice + RGB chromatic tear while swapping between real brand names */
-  .banner h1 { position:relative; margin:0; font-size:24px; letter-spacing:.5px; display:inline-block; cursor:pointer; user-select:none; filter:drop-shadow(0 0 10px rgba(200,200,200,.18)); transition:filter .3s ease; }
-  .banner h1:hover { filter:drop-shadow(0 0 18px rgba(113,112,255,.45)); }
-  .banner h1::before, .banner h1::after {
-    content:attr(data-text); position:absolute; left:0; top:0; width:100%; height:100%;
-    pointer-events:none; opacity:0;
-  }
-  .banner h1.brand-swap { animation:brand-swap .58s steps(1,end); }
-  .banner h1.brand-swap::before { color:#00f3ff; opacity:.92; animation:glitch-top .58s steps(1,end); }
-  .banner h1.brand-swap::after  { color:#ff0055; opacity:.88; animation:glitch-bot .58s steps(1,end); }
-  @keyframes brand-swap {
-    0%   { transform:translate(0,0);               filter:drop-shadow(0 0 10px rgba(200,200,200,.18)); }
-    12%  { transform:translate(-4px,1px) skewX(-6deg); filter:drop-shadow(-4px 0 #00f3ff) drop-shadow(4px 0 #ff0055); }
-    26%  { transform:translate(5px,-1px) skewX(5deg);  filter:drop-shadow(4px 0 #00f3ff) drop-shadow(-4px 0 #ff0055); }
-    42%  { transform:translate(-6px,0) skewX(-8deg);   filter:drop-shadow(-3px 0 var(--green)) drop-shadow(5px 0 #ff0055); }
-    56%  { transform:translate(4px,1px) skewX(4deg);   filter:drop-shadow(3px 0 #00f3ff) drop-shadow(-3px 0 var(--accent)); }
-    72%  { transform:translate(-3px,-1px) skewX(-3deg);filter:drop-shadow(-2px 0 #00f3ff) drop-shadow(2px 0 #ff0055); }
-    86%  { transform:translate(2px,0) skewX(2deg);     filter:drop-shadow(-1px 0 var(--accent)); }
-    100% { transform:translate(0,0);               filter:drop-shadow(0 0 10px rgba(200,200,200,.18)); }
-  }
-  @keyframes glitch-top {
-    0%, 100% { clip-path:inset(0 0 100% 0); transform:translate(0,0); opacity:0; }
-    12% { clip-path:inset(8% 0 58% 0);  transform:translate(-9px,-2px); opacity:.95; }
-    26% { clip-path:inset(42% 0 28% 0); transform:translate(8px,1px);   opacity:.9; }
-    42% { clip-path:inset(14% 0 48% 0); transform:translate(-11px,0);   opacity:.95; }
-    56% { clip-path:inset(64% 0 8% 0);  transform:translate(7px,-1px);  opacity:.85; }
-    72% { clip-path:inset(26% 0 46% 0); transform:translate(-5px,1px);  opacity:.75; }
-    86% { clip-path:inset(5% 0 74% 0);  transform:translate(3px,0);     opacity:.5; }
-  }
-  @keyframes glitch-bot {
-    0%, 100% { clip-path:inset(100% 0 0 0); transform:translate(0,0); opacity:0; }
-    12% { clip-path:inset(54% 0 12% 0); transform:translate(9px,2px);   opacity:.9; }
-    26% { clip-path:inset(18% 0 52% 0); transform:translate(-8px,-1px); opacity:.95; }
-    42% { clip-path:inset(62% 0 6% 0);  transform:translate(11px,1px);  opacity:.9; }
-    56% { clip-path:inset(22% 0 44% 0); transform:translate(-7px,2px);  opacity:.85; }
-    72% { clip-path:inset(58% 0 18% 0); transform:translate(5px,-1px);  opacity:.75; }
-    86% { clip-path:inset(72% 0 8% 0);  transform:translate(-3px,0);    opacity:.5; }
-  }
+  .banner { position:relative; overflow:hidden; background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:16px; text-align:center; margin-bottom:12px; }
+  /* Subtle monochrome fade while swapping between brand names */
+  .banner h1 { position:relative; margin:0; font-size:22px; font-weight:600; letter-spacing:-0.01em; display:inline-block; cursor:pointer; user-select:none; color:var(--text); transition:opacity 120ms ease; }
+  .banner h1:hover { opacity:.85; }
+  .banner h1.brand-swap { animation:brand-fade .4s ease-in-out; }
+  @keyframes brand-fade { 50% { opacity:.35; } }
   @media (prefers-reduced-motion: reduce) {
-    .banner h1.brand-swap { animation:brand-fade .4s ease-in-out; }
-    .banner h1.brand-swap::before, .banner h1.brand-swap::after, .banner.glitching::after { animation:none; opacity:0; }
-    @keyframes brand-fade { 50% { opacity:.35; } }
+    .banner h1.brand-swap { animation:none; }
   }
-  .banner p { margin:4px 0 0; color:var(--muted); font-size:12px; }
-  .preview { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; align-items:center; gap:10px; }
-  .dot { width:12px; height:12px; border-radius:50%; background:#666; flex:none; }
-  .dot.recording { background:#e02020; box-shadow:0 0 8px #e02020; }
-  .dot.transcribing { background:#e0a020; }
+  .banner p { margin:4px 0 0; color:var(--text-2); font-size:12px; }
+  .preview { background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; align-items:center; gap:10px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--text-3); flex:none; }
+  .dot.recording { background:var(--bad); }
+  .dot.transcribing { background:var(--warn); }
+  .dot.ok { background:var(--ok); }
   .preview-text { font-size:13px; color:var(--text); min-height:18px; }
-  .tabs { display:flex; gap:6px; margin-bottom:10px; }
-  .tab { background:var(--bg); color:var(--muted); border:1px solid var(--border); padding:8px 14px; border-radius:8px; cursor:pointer; font-size:13px; }
-  .tab.active { background:var(--card); color:var(--text); border-color:#3a3a3a; }
-  .panel { display:none; background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .tabs { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:12px; }
+  .tab { height:30px; padding:0 12px; border:none; border-radius:6px; background:transparent; color:var(--text-2); font:inherit; cursor:pointer; transition:background 120ms ease, color 120ms ease; }
+  .tab:hover, .tab:focus-visible { background:var(--bg-hover); color:var(--text); outline:none; }
+  .tab.active { background:var(--bg-hover); color:var(--text); font-weight:500; }
+  .panel { display:none; background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:16px; }
   .panel.active { display:block; }
-  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
-  input[type=text], input[type=number], select, textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid #2c2c2c; border-radius:6px; padding:8px; font-size:13px; }
-  textarea { min-height:78px; font-family:monospace; }
-  .chk { display:flex; align-items:center; gap:8px; margin:8px 0; color:var(--text); font-size:13px; }
-  .row { display:flex; gap:10px; align-items:center; margin-top:14px; }
-  button { background:var(--card); color:var(--text); border:1px solid #2c2c2c; border-radius:6px; padding:8px 14px; cursor:pointer; font-weight:500; }
-  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
-  .status { font-size:12px; color:var(--green); margin-top:10px; min-height:16px; }
+  label { display:block; font-size:12px; color:var(--text-2); margin:12px 0 4px; }
+  input[type=text], input[type=number], select, textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font-size:13px; font-family:inherit; color-scheme:dark; }
+  input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus { outline:none; border-color:var(--line-focus); }
+  textarea { min-height:78px; font-family:ui-monospace,"JetBrains Mono","Cascadia Code",Consolas,monospace; font-size:12px; }
+  code { font-family:ui-monospace,"JetBrains Mono","Cascadia Code",Consolas,monospace; font-size:12px; background:var(--bg-2); border:1px solid var(--line); border-radius:4px; padding:1px 5px; color:var(--text); }
+  .chk { display:flex; align-items:flex-start; gap:8px; margin:8px 0; color:var(--text); font-size:13px; cursor:pointer; }
+  .chk input[type=checkbox] { margin-top:3px; flex:none; accent-color:var(--text-2); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:14px; }
+  button { height:30px; padding:0 12px; border-radius:6px; border:none; background:transparent; color:var(--text-2); font:inherit; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:background 120ms ease, color 120ms ease; }
+  button:hover, button:focus-visible { background:var(--bg-hover); color:var(--text); outline:none; }
+  button.primary { font-weight:600; }
+  button:disabled, button[disabled] { opacity:0.4; cursor:default; }
+  button:disabled:hover, button[disabled]:hover { background:transparent; color:var(--text-2); }
+  .status { font-size:12px; color:var(--ok); margin-top:10px; min-height:16px; }
   .phrase { font-size:18px; font-weight:600; margin:10px 0; }
+  @media (max-width: 520px) {
+    body { padding:12px; }
+    .panel { padding:12px; }
+  }
 </style>
 </head>
 <body>
@@ -597,12 +577,12 @@ const webUIHTML = `<!doctype html>
   </div>
 
   <div id="tab-train" class="panel">
-    <div style="border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:16px;background:var(--bg)">
-      <div style="font-size:11px;color:var(--accent);letter-spacing:1px;font-weight:600;margin-bottom:4px">CUSTOM WORD OR WEBSITE TRAINING</div>
-      <p style="font-size:12px;color:var(--muted);margin:0 0 10px">Type any tricky website, name, or phrase (e.g., <code>adeptuscamini.com</code>), click <b>Record Take</b>, say it out loud, then click <b>Stop</b>. Record 2&ndash;3 takes if it hears slight variations, then save.</p>
+    <div style="border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px;background:var(--bg)">
+      <div style="font-size:11px;color:var(--text-2);letter-spacing:1px;font-weight:600;margin-bottom:4px">CUSTOM WORD OR WEBSITE TRAINING</div>
+      <p style="font-size:12px;color:var(--text-2);margin:0 0 10px">Type any tricky website, name, or phrase (e.g., <code>adeptuscamini.com</code>), click <b>Record Take</b>, say it out loud, then click <b>Stop</b>. Record 2&ndash;3 takes if it hears slight variations, then save.</p>
       <label style="margin-top:0">Target Text to Type</label>
       <input type="text" id="customTarget" placeholder="e.g., adeptuscamini.com">
-      <div id="customHeard" style="font-size:13px;color:var(--muted);margin:8px 0">Type your target above and click Record Take.</div>
+      <div id="customHeard" style="font-size:13px;color:var(--text-2);margin:8px 0">Type your target above and click Record Take.</div>
       <textarea id="customLearned" placeholder="Staged rules appear here as: misheard = target (editable, one per line)"></textarea>
       <div class="row">
         <button id="customRecBtn" class="primary" onclick="toggleCustomRec()">Record Take</button>
@@ -611,11 +591,11 @@ const webUIHTML = `<!doctype html>
       </div>
     </div>
 
-    <div style="border-top:1px solid var(--border);padding-top:14px">
-      <div style="font-size:11px;color:var(--muted);letter-spacing:1px;margin-bottom:4px">GUIDED 20-PHRASE CALIBRATION</div>
-      <div id="trainProgress" style="font-size:11px;color:var(--muted);letter-spacing:1px">PHRASE 1</div>
+    <div style="border-top:1px solid var(--line);padding-top:14px">
+      <div style="font-size:11px;color:var(--text-2);letter-spacing:1px;margin-bottom:4px">GUIDED 20-PHRASE CALIBRATION</div>
+      <div id="trainProgress" style="font-size:11px;color:var(--text-2);letter-spacing:1px">PHRASE 1</div>
       <div id="trainPhrase" class="phrase"></div>
-      <div id="trainHeard" style="font-size:13px;color:var(--muted);margin-bottom:8px">Click Record, speak clearly, then Stop.</div>
+      <div id="trainHeard" style="font-size:13px;color:var(--text-2);margin-bottom:8px">Click Record, speak clearly, then Stop.</div>
       <textarea id="trainLearned" readonly placeholder="Learned corrections will appear here..."></textarea>
       <div class="row">
         <button id="recBtn" class="primary" onclick="toggleTrainRec()">Record</button>
