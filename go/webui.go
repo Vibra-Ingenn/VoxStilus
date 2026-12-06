@@ -487,6 +487,7 @@ const webUIHTML = `<!doctype html>
   }
   .banner p { margin:4px 0 0; color:var(--text-2); font-size:12px; }
   .preview { background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; align-items:center; gap:10px; }
+  .footer-motto { margin:28px auto 8px; text-align:center; font-style:italic; font-size:13px; letter-spacing:0.02em; color:var(--text-3); }
   .dot { width:8px; height:8px; border-radius:50%; background:var(--text-3); flex:none; }
   .dot.recording { background:var(--bad); }
   .dot.transcribing { background:var(--warn); }
@@ -610,6 +611,7 @@ const webUIHTML = `<!doctype html>
     <button class="primary" onclick="saveCfg(true)">Save &amp; Restart Service</button>
   </div>
   <div id="status" class="status"></div>
+  <p class="footer-motto" lang="la" title="We refuse to accept the same broken things, we build differently!">Recusamus eadem fracta accipere. Nos aliter aedificamus.</p>
 </div>
 <script>
 let phrases = [], pIdx = 0, recActive = false, customRecActive = false, learnedPairs = [], customTargets = [];
