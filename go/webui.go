@@ -523,7 +523,7 @@ const webUIHTML = `<!doctype html>
 <div class="wrap">
   <div class="banner">
     <h1 id="brandTitle" data-text="VoxStilus">VoxStilus</h1>
-    <p>Pure-Go Wayland Dictation &bull; Internal Preview &amp; Atomic Clipboard Paste</p>
+    <p>Talk instead of type. Runs on your own PC.</p>
   </div>
   <div class="preview">
     <div id="dot" class="dot"></div>
