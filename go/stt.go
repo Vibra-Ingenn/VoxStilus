@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -32,28 +32,8 @@ type managedWhisperServer struct {
 
 var (
 	globalWhisperServer = &managedWhisperServer{}
-	sttHTTPClient       = &http.Client{Timeout: 45 * time.Second}
+	sttHTTPClient       = &http.Client{Timeout: 180 * time.Second}
 )
-
-func findWhisperServerBin() (string, string) {
-	home, _ := os.UserHomeDir()
-	unslothBin := filepath.Join(home, ".unsloth", "whisper.cpp", "build", "bin", "whisper-server")
-	if st, err := os.Stat(unslothBin); err == nil && !st.IsDir() {
-		cudaLib := filepath.Join(home, ".unsloth", "studio", "unsloth_studio", "lib", "python3.13", "site-packages", "nvidia", "cu13", "lib")
-		ldParts := []string{filepath.Dir(unslothBin)}
-		if _, err := os.Stat(cudaLib); err == nil {
-			ldParts = append(ldParts, cudaLib)
-		}
-		if cur := os.Getenv("LD_LIBRARY_PATH"); cur != "" {
-			ldParts = append(ldParts, cur)
-		}
-		return unslothBin, strings.Join(ldParts, ":")
-	}
-	if p, err := exec.LookPath("whisper-server"); err == nil {
-		return p, os.Getenv("LD_LIBRARY_PATH")
-	}
-	return "", ""
-}
 
 func isTCPOpen(addr string) bool {
 	c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
@@ -94,19 +74,17 @@ func ensureWhisperServer(cfg Config) error {
 		return nil
 	}
 
-	// If an external STT server is already listening there and we didn't spawn it, use it directly.
 	if globalWhisperServer.cmd == nil && isTCPOpen(hostPort) {
 		return nil
 	}
 
-	// Only auto-spawn for local loopback endpoints.
 	if host != "127.0.0.1" && host != "localhost" {
 		return nil
 	}
 
 	globalWhisperServer.stopLocked()
 
-	binPath, ldPath := findWhisperServerBin()
+	binPath, extraPath := findWhisperServerBin()
 	if binPath == "" {
 		return fmt.Errorf("whisper-server binary not found")
 	}
@@ -124,22 +102,13 @@ func ensureWhisperServer(cfg Config) error {
 		"--port", port,
 		"--inference-path", infPath,
 		"-t", "8",
-		"-nt",
-		"-sns",
-		"-et", "2.40",
-		"-lpt", "-1.00",
-		"-nth", "0.60",
 	}
 	if strings.TrimSpace(cfg.CustomWordsPrompt) != "" {
 		args = append(args, "--prompt", strings.TrimSpace(cfg.CustomWordsPrompt))
 	}
 
 	cmd := exec.Command(binPath, args...)
-	env := os.Environ()
-	if ldPath != "" {
-		env = append(env, "LD_LIBRARY_PATH="+ldPath)
-	}
-	cmd.Env = env
+	configureWhisperCmd(cmd, extraPath)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start whisper-server: %w", err)
 	}
@@ -165,7 +134,7 @@ func ensureWhisperServer(cfg Config) error {
 	globalWhisperServer.endpoint = cfg.STTEndpoint
 	globalWhisperServer.modelPath = cfg.WhisperModelPath
 	globalWhisperServer.prompt = cfg.CustomWordsPrompt
-	log.Printf("[STT] native CUDA whisper-server ready at %s (%s)", cfg.STTEndpoint, cfg.WhisperModelPath)
+	log.Printf("[STT] whisper-server ready at %s (%s)", cfg.STTEndpoint, cfg.WhisperModelPath)
 	return nil
 }
 
@@ -191,89 +160,27 @@ func prewarmSTT(cfg Config) {
 	}
 }
 
-const (
-	sttPCMBytesPerSec = 32000 // 16kHz 16-bit mono
-	sttMaxChunkBytes  = 25 * sttPCMBytesPerSec
-	sttMinSplitBytes  = 18 * sttPCMBytesPerSec
-	sttSplitWinBytes  = 3200 // 100ms RMS window
-	sttSplitStepBytes = 1600 // 50ms search step
-)
-
-// splitPCMForSTT splits 16kHz s16le mono PCM longer than 25s at the quietest 100ms pause
-// between 18s and 25s so no chunk crosses Whisper's 30-second single-window boundary.
-func splitPCMForSTT(pcm []byte) [][]byte {
-	n := len(pcm) &^ 1
-	if n < 2 {
-		return nil
-	}
-	pcm = pcm[:n]
-	if len(pcm) <= sttMaxChunkBytes {
-		return [][]byte{pcm}
-	}
-
-	var chunks [][]byte
-	for len(pcm) > sttMaxChunkBytes {
-		splitAt := sttMaxChunkBytes
-		bestRMS := 2.0
-		maxStart := sttMaxChunkBytes - sttSplitWinBytes
-		for pos := sttMinSplitBytes; pos <= maxStart; pos += sttSplitStepBytes {
-			rms := pcmRMS(pcm[pos : pos+sttSplitWinBytes])
-			if rms < bestRMS {
-				bestRMS = rms
-				splitAt = (pos + sttSplitWinBytes/2) &^ 1
-			}
-		}
-		if splitAt < 2 {
-			splitAt = sttMaxChunkBytes
-		}
-		chunks = append(chunks, pcm[:splitAt])
-		pcm = pcm[splitAt:]
-	}
-	if len(pcm) >= 2 {
-		chunks = append(chunks, pcm)
-	}
-	return chunks
-}
-
-// transcribePCM transcribes raw 16kHz s16le mono PCM, automatically chunking audio >25s on pauses.
-func transcribePCM(pcm []byte, cfg Config) (string, error) {
-	chunks := splitPCMForSTT(pcm)
-	if len(chunks) == 0 {
-		return "", nil
-	}
-	if len(chunks) == 1 {
-		return transcribeWAV(encodeWAV(chunks[0]), cfg)
-	}
-
-	parts := make([]string, 0, len(chunks))
-	for _, chunk := range chunks {
-		if len(chunk) < sttSplitWinBytes {
-			continue
-		}
-		text, err := transcribeWAV(encodeWAV(chunk), cfg)
-		if err != nil {
-			return "", err
-		}
-		text = strings.TrimSpace(text)
-		if text != "" {
-			parts = append(parts, text)
-		}
-	}
-	return strings.Join(parts, " "), nil
-}
-
-// transcribeWAV sends WAV audio to an OpenAI-compatible STT endpoint (e.g. native CUDA whisper-server / Janus),
-// or falls back to local whisper-cli if installed in PATH.
 func transcribeWAV(wav []byte, cfg Config) (string, error) {
+	return transcribeWAVContext(context.Background(), wav, cfg)
+}
+
+func transcribePCM(pcm []byte, cfg Config) (string, error) {
+	return transcribeWAV(encodeWAV(pcm), cfg)
+}
+
+func transcribeWAVContext(ctx context.Context, wav []byte, cfg Config) (string, error) {
 	if len(wav) <= 44 {
 		return "", nil
 	}
 
 	if cfg.STTEndpoint != "" {
 		_ = ensureWhisperServer(cfg)
-		text, err := transcribeHTTP(wav, cfg.STTEndpoint)
+		text, err := transcribeHTTPContext(ctx, wav, cfg.STTEndpoint)
 		if err == nil {
 			return text, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		if _, lookErr := exec.LookPath("whisper-cli"); lookErr != nil {
 			return "", err
@@ -287,7 +194,7 @@ func transcribeWAV(wav []byte, cfg Config) (string, error) {
 	return "", fmt.Errorf("no STT backend reachable at %s and no whisper-cli in PATH", cfg.STTEndpoint)
 }
 
-func transcribeHTTP(wav []byte, endpoint string) (string, error) {
+func transcribeHTTPContext(ctx context.Context, wav []byte, endpoint string) (string, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	fw, err := mw.CreateFormFile("file", "audio.wav")
@@ -300,7 +207,7 @@ func transcribeHTTP(wav []byte, endpoint string) (string, error) {
 	_ = mw.WriteField("response_format", "json")
 	_ = mw.Close()
 
-	req, err := http.NewRequest(http.MethodPost, endpoint, &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
 	if err != nil {
 		return "", err
 	}
@@ -340,7 +247,7 @@ func transcribeCLI(cliPath string, wav []byte, modelPath string) (string, error)
 	}
 	_ = tmp.Close()
 
-	out, err := exec.Command(cliPath, "-m", modelPath, "-f", tmpName, "--no-timestamps", "-nt", "-sns", "-et", "2.40", "-lpt", "-1.00", "-nth", "0.60").Output()
+	out, err := exec.Command(cliPath, "-m", modelPath, "-f", tmpName, "--no-timestamps", "-nt").Output()
 	if err != nil {
 		return "", fmt.Errorf("whisper-cli failed: %w", err)
 	}

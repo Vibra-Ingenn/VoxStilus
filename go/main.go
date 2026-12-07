@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -16,27 +17,28 @@ const minSpeechPCMBytes = 16000 // ~0.50s at 16kHz 16-bit mono
 const version = "1.0.0"
 
 func printUsage() {
-	fmt.Fprintf(os.Stdout, `VoxStilus (Talk-n' Type) — local hold-to-talk voice keyboard for Linux (Wayland).
+	fmt.Fprintf(os.Stdout, `VoxStilus (Talk-n' Type) — local hold-to-talk voice keyboard for Linux (Wayland) and Windows.
 
 Usage:
   voxstilus                 Run the dictation daemon (mic, hotkey, paste, settings UI on 127.0.0.1:18081)
-  voxstilus --settings      Open the settings UI in a browser window
+  voxstilus --settings      Open the settings UI in a browser window (or tray on Windows)
   voxstilus --train         Open the settings UI on the voice-training tab
   voxstilus --version       Print version and exit
   voxstilus --help, -h      Show this help and exit
 
 Configuration:
-  ~/.config/voxstilus/config.json   Hold key, STT URL, dictionary, Janus cleanup, etc.
+  Linux:   ~/.config/voxstilus/config.json
+  Windows: %%LOCALAPPDATA%%\VoxStilus\config.json
 
 Environment (optional overrides):
   VOXSTILUS_STT_URL          Speech-to-text HTTP endpoint (OpenAI-style /v1/audio/transcriptions)
   VOXSTILUS_WHISPER_MODEL    Local GGML model path for bundled whisper-server
-  VOXSTILUS_TERMINAL=1       Force Ctrl+Shift+V paste in terminal windows
-  XDG_CONFIG_HOME            Base directory for config (default ~/.config)
+  VOXSTILUS_TERMINAL=1       Force Ctrl+Shift+V paste in terminal windows (Linux)
+  XDG_CONFIG_HOME            Base directory for config on Linux (default ~/.config)
 
 Stop the daemon:
-  If started in a terminal: Ctrl+C
-  If installed via install.sh: systemctl --user stop voxstilus.service
+  Linux terminal: Ctrl+C, or systemctl --user stop voxstilus.service after install.sh
+  Windows: right-click tray icon → Quit VoxStilus
 `)
 }
 
@@ -57,19 +59,15 @@ func main() {
 	}
 
 	log.SetFlags(log.Ltime)
+	if !ensureSingleInstance() {
+		log.Printf("VoxStilus already running; opened settings UI and exiting duplicate instance")
+		return
+	}
 	cfg := loadConfig()
-	log.Printf("VoxStilus (Pure Go, CGO_ENABLED=0, headless) starting | key=%s mode=%s stt=%s", cfg.HoldKey, cfg.TriggerMode, cfg.STTEndpoint)
+	log.Printf("VoxStilus (Pure Go, CGO_ENABLED=0) starting | key=%s mode=%s stt=%s", cfg.HoldKey, cfg.TriggerMode, cfg.STTEndpoint)
 
-	if err := globalUInput.Init(); err != nil {
-		log.Printf("[INPUT] direct /dev/uinput note (%v); ydotool/wtype fallback active", err)
-	} else {
-		log.Printf("[INPUT] persistent /dev/uinput virtual keyboard ready")
-	}
-	if err := globalClipboard.EnsureConnected(); err != nil {
-		log.Printf("[CLIPBOARD] wayland data-control note (%v); wl-copy fallback active", err)
-	} else {
-		log.Printf("[CLIPBOARD] pure-Go Wayland data-control service active")
-	}
+	initPlatformInput()
+	syncAutoStartWithConfig(cfg)
 
 	go prewarmSTT(cfg)
 	go func() {
@@ -90,14 +88,36 @@ func main() {
 	var lastCommittedAt time.Time
 	var liveTranscriptBuf strings.Builder
 	liveTranscriptBuf.Grow(4096)
-	var stopPreview chan struct{}
+	var stopPreview context.CancelFunc
 	var previewDone chan struct{}
+
+	var noticeTimer *time.Timer
+	showTransientNotice := func(msg string) {
+		sessionMu.Lock()
+		if noticeTimer != nil {
+			noticeTimer.Stop()
+		}
+		emitPreviewState("notice", msg)
+		noticeTimer = time.AfterFunc(3800*time.Millisecond, func() {
+			sessionMu.Lock()
+			stillIdle := !recording
+			sessionMu.Unlock()
+			if stillIdle {
+				emitPreviewState("idle", "")
+			}
+		})
+		sessionMu.Unlock()
+	}
 
 	onPress := func() {
 		sessionMu.Lock()
 		defer sessionMu.Unlock()
 		if recording {
 			return
+		}
+		if noticeTimer != nil {
+			noticeTimer.Stop()
+			noticeTimer = nil
 		}
 		cancelPendingClipboardRestore()
 		cfg = loadConfig()
@@ -116,31 +136,35 @@ func main() {
 
 		// Accumulate live partials strictly in RAM — never touch window focus or inject keys mid-speech.
 		curCfg := cfg
-		sp := make(chan struct{})
+		pCtx, cancelP := context.WithCancel(context.Background())
 		pd := make(chan struct{})
-		stopPreview = sp
+		stopPreview = cancelP
 		previewDone = pd
 		emitPreviewState("recording", "")
 		log.Printf("[LISTENING] speak now (in-memory preview only — no focus steal or external typing)")
 
 		go func() {
 			defer close(pd)
-			ticker := time.NewTicker(450 * time.Millisecond)
+			ticker := time.NewTicker(1400 * time.Millisecond)
 			defer ticker.Stop()
+			const maxPreviewBytes = 32000 * 8 // cap preview window to last 8s so CPU whisper stays responsive
 			for {
 				select {
-				case <-sp:
+				case <-pCtx.Done():
 					return
 				case <-ticker.C:
 					snap := recorder.Snapshot()
 					if len(snap) < minSpeechPCMBytes {
 						continue
 					}
+					if len(snap) > maxPreviewBytes {
+						snap = snap[len(snap)-maxPreviewBytes:]
+					}
 					snapRMS := pcmRMS(snap)
 					if snapRMS < curCfg.MicSilenceThreshold {
 						continue
 					}
-					raw, err := transcribePCM(snap, curCfg)
+					raw, err := transcribeWAVContext(pCtx, encodeWAV(snap), curCfg)
 					if err != nil {
 						continue
 					}
@@ -180,7 +204,7 @@ func main() {
 		stopPreview = nil
 		previewDone = nil
 		if sp != nil {
-			close(sp)
+			sp()
 		}
 		pcm := recorder.Stop()
 		ducker.Restore()
@@ -196,28 +220,38 @@ func main() {
 		}
 		emitPreviewState("transcribing", "")
 
+		log.Printf("[RECORDED] duration=%.2fs bytes=%d", durSec, len(pcm))
+
 		if len(pcm) < minSpeechPCMBytes { // < 0.50s
-			emitPreviewState("idle", "")
 			log.Printf("[IDLE] too short (%d bytes, %.2fs < 0.50s)", len(pcm), float64(len(pcm))/32000.0)
+			showTransientNotice("Too short — hold key slightly longer.")
 			return
 		}
 		rms := pcmRMS(pcm)
 		if rms < curCfg.MicSilenceThreshold {
-			emitPreviewState("idle", "")
 			log.Printf("[IDLE] silence (rms=%.5f < %.5f)", rms, curCfg.MicSilenceThreshold)
+			showTransientNotice("No audio detected — check mic and retry.")
 			return
 		}
 
-		log.Printf("[TRANSCRIBING] %d bytes PCM (rms=%.4f)...", len(pcm), rms)
-		rawText, err := transcribePCM(pcm, curCfg)
+		log.Printf("[TRANSCRIBING] %d bytes PCM (dur=%.2fs rms=%.4f)...", len(pcm), durSec, rms)
+		wavBytes := encodeWAV(pcm)
+		rawText, err := transcribeWAV(wavBytes, curCfg)
 		if err != nil {
-			emitPreviewState("idle", "")
-			log.Printf("[ERROR] STT failed: %v", err)
+			log.Printf("[WARN] STT attempt 1 failed (%v); restarting whisper-server and retrying once...", err)
+			stopSTTServer()
+			time.Sleep(250 * time.Millisecond)
+			rawText, err = transcribeWAV(wavBytes, curCfg)
+		}
+		if err != nil {
+			log.Printf("[ERROR] STT failed after retry: %v", err)
+			showTransientNotice("Engine restarted — please say that again.")
+			go saveSessionRecording(pcm, "[STT_ERROR: "+err.Error()+"]", durSec, curCfg.RecordingRetentionHours)
 			return
 		}
 		if isShortOrSilentJunk(rawText, durSec, rms, curCfg.CustomWordsPrompt) {
-			emitPreviewState("idle", "")
 			log.Printf("[IDLE] ignored short/silent junk %q (dur=%.2fs rms=%.5f)", rawText, durSec, rms)
+			showTransientNotice("Didn't catch that — please try again.")
 			return
 		}
 
@@ -267,6 +301,7 @@ func main() {
 		log.Printf("[PASTING] %q", pasteText)
 		if err := atomicPasteWithPreserve(pasteText, curCfg.PreserveClipboard); err != nil {
 			log.Printf("[ERROR] paste failed: %v", err)
+			showTransientNotice("Paste blocked (Admin window?).")
 			appendDeliveryFailure(pasteText, "PASTE_FAIL")
 		} else {
 			sessionMu.Lock()
@@ -281,17 +316,28 @@ func main() {
 	}
 
 	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerShutdown := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+		})
+	}
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		triggerShutdown()
+	}()
+
+	go startTray(stopCh, triggerShutdown)
 
 	listener := NewKeyListener(cfg.HoldKey, cfg.TriggerMode, onPress, onRelease)
 	go listener.Run(stopCh)
 
-	<-sigCh
-	close(stopCh)
+	<-stopCh
 	ducker.Restore()
 	stopSTTServer()
-	globalClipboard.Close()
-	globalUInput.Close()
+	closePlatformInput()
 	log.Printf("VoxStilus exiting cleanly")
 }

@@ -2,6 +2,7 @@ release/
 
 # Compiled binary, backups & local runtime state
 go/voxstilus
+go/voxstilus.exe
 go/voxstilus.backup-*
 go/.*.bak-*
 *.bak-*

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -37,34 +36,11 @@ type Config struct {
 	JanusModel              string            `json:"janus_model"`
 }
 
-func configFilePath() string {
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".config")
-	}
-	newPath := filepath.Join(base, "voxstilus", "config.json")
-	if _, err := os.Stat(newPath); os.IsNotExist(err) {
-		legacyPath := filepath.Join(base, "talk-to-type", "config.json")
-		if data, readErr := os.ReadFile(legacyPath); readErr == nil {
-			if mkErr := os.MkdirAll(filepath.Dir(newPath), 0o755); mkErr == nil {
-				_ = os.WriteFile(newPath, data, 0o644)
-			}
-		}
-	}
-	return newPath
-}
-
-func defaultWhisperModelPath() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local/share/vocalinux/models/whispercpp/ggml-small.en.bin")
-}
-
 func defaultConfig() Config {
 	return Config{
-		HoldKey:                 "KEY_RIGHTALT",
+		HoldKey:                 defaultHoldKey(),
 		TriggerMode:             "hold",
-		AutoDuckMedia:           true,
+		AutoDuckMedia:           defaultAutoDuckMedia(),
 		AudioFeedback:           true,
 		NotifyFeedback:          false,
 		PreserveClipboard:       true,
@@ -78,7 +54,7 @@ func defaultConfig() Config {
 		SentencePauseMs:         700,
 		MicSilenceThreshold:     0.003,
 		RecordingRetentionHours: 24,
-		JanusURL:                "http://127.0.0.1:8080/v1/chat/completions",
+		JanusURL:                defaultJanusURL(),
 	}
 }
 
@@ -89,7 +65,7 @@ func loadConfig() Config {
 		_ = json.Unmarshal(data, &cfg)
 	}
 	if cfg.HoldKey == "" {
-		cfg.HoldKey = "KEY_RIGHTALT"
+		cfg.HoldKey = defaultHoldKey()
 	}
 	if cfg.TriggerMode == "" {
 		cfg.TriggerMode = "hold"
@@ -116,7 +92,7 @@ func loadConfig() Config {
 		cfg.RecordingRetentionHours = 24
 	}
 	if cfg.JanusURL == "" {
-		cfg.JanusURL = "http://127.0.0.1:8080/v1/chat/completions"
+		cfg.JanusURL = defaultJanusURL()
 	}
 	if cfg.CustomDictionary == nil {
 		cfg.CustomDictionary = map[string]string{}
@@ -444,6 +420,8 @@ func applyCustomDictionary(text string, dict map[string]string) string {
 func processText(raw string, cfg Config) string {
 	text := strings.TrimSpace(soundTagRe.ReplaceAllString(raw, " "))
 	text = leadingHallucinationRe.ReplaceAllString(text, "")
+	text = strings.ReplaceAll(text, "\r\n", " ")
+	text = strings.ReplaceAll(text, "\n", " ")
 	text = multiSpaceRe.ReplaceAllString(text, " ")
 	text = strings.TrimSpace(text)
 	if text == "" {

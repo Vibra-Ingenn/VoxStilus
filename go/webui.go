@@ -6,7 +6,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,28 +13,30 @@ import (
 	"time"
 )
 
-var calibrationPhrases = []string{
-	"Alabama, Mississippi, and Minnesota.",
-	"Massachusetts, Connecticut, and Illinois.",
-	"Hawaii, Arkansas, and Albuquerque.",
-	"Pennsylvania, Tennessee, and Oklahoma.",
-	"Wyoming, Wisconsin, and Oregon.",
-	"Their code is over there, and they're testing it.",
-	"You're right about your Linux setup.",
-	"I'm pushing VoxStilus to GitHub and the AUR.",
-	"Running CUDA on Wayland with COSMIC and Niri.",
-	"Check systemd and Wayland in the terminal.",
-	"Janus, Vibra-Ingenn, and Talk-n' Type.",
-	"Open the settings file and save config dot json.",
-	"Use camel case user ID and snake case max retries.",
-	"Anyway, basically, I just wanted to get that working right now.",
-	"So instead of waiting until the end, keep live streaming internal.",
-	"Wednesday, February, and thoroughly.",
-	"Specifically, statistics, and architecture.",
-	"Entrepreneurship and bureaucracy.",
-	"Parallel processing and asynchronous callbacks.",
-	"She sells seashells, crisp speech, and clear pronunciation.",
-}
+var calibrationPhrases = func() []string {
+	p := []string{
+		"Alabama, Mississippi, and Minnesota.",
+		"Massachusetts, Connecticut, and Illinois.",
+		"Hawaii, Arkansas, and Albuquerque.",
+		"Pennsylvania, Tennessee, and Oklahoma.",
+		"Wyoming, Wisconsin, and Oregon.",
+		"Their code is over there, and they're testing it.",
+	}
+	p = append(p, platformCalibrationPhrases()...)
+	p = append(p,
+		"Janus, Vibra-Ingenn, and Talk-n' Type.",
+		"Open the settings file and save config dot json.",
+		"Use camel case user ID and snake case max retries.",
+		"Anyway, basically, I just wanted to get that working right now.",
+		"So instead of waiting until the end, keep live streaming internal.",
+		"Wednesday, February, and thoroughly.",
+		"Specifically, statistics, and architecture.",
+		"Entrepreneurship and bureaucracy.",
+		"Parallel processing and asynchronous callbacks.",
+		"She sells seashells, crisp speech, and clear pronunciation.",
+	)
+	return p
+}()
 
 var trainerTokenRe = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9'_-]*`)
 
@@ -65,7 +66,6 @@ func diffHeardVsExpected(expected, heard string) [][2]string {
 		}
 	}
 
-	// Collect matched index pairs
 	type match struct{ i, j int }
 	var matches []match
 	i, j := 0, 0
@@ -92,6 +92,12 @@ func diffHeardVsExpected(expected, heard string) [][2]string {
 				hrdSpan := strings.TrimSpace(strings.Join(hrdToks[prevI:cur.i], " "))
 				expSpan := strings.TrimSpace(strings.Join(expToks[prevJ:cur.j], " "))
 				if hrdSpan != "" && expSpan != "" && !strings.EqualFold(hrdSpan, expSpan) {
+					if _, isStop := learnerStopwords[strings.ToLower(hrdSpan)]; isStop {
+						continue
+					}
+					if _, isStopExp := learnerStopwords[strings.ToLower(expSpan)]; isStopExp {
+						continue
+					}
 					pairs = append(pairs, [2]string{strings.ToLower(hrdSpan), expSpan})
 				}
 			}
@@ -164,12 +170,12 @@ func saveFullConfig(cfg Config) error {
 	if data, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(data, &doc)
 	}
-	b, err := json.Marshal(cfg)
+	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
 	var updated map[string]any
-	if err := json.Unmarshal(b, &updated); err != nil {
+	if err := json.Unmarshal(raw, &updated); err != nil {
 		return err
 	}
 	for k, v := range updated {
@@ -183,21 +189,6 @@ func saveFullConfig(cfg Config) error {
 		return err
 	}
 	return os.WriteFile(path, append(out, '\n'), 0o644)
-}
-
-func listMicSources() []string {
-	var sources []string
-	if p, err := exec.LookPath("pactl"); err == nil {
-		if out, err := exec.Command(p, "list", "short", "sources").Output(); err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 && !strings.Contains(fields[1], ".monitor") {
-					sources = append(sources, fields[1])
-				}
-			}
-		}
-	}
-	return sources
 }
 
 func startWebUI(addr string) error {
@@ -250,9 +241,10 @@ func startWebUI(addr string) error {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"config":  loadConfig(),
-				"mics":    listMicSources(),
-				"phrases": calibrationPhrases,
+				"config":          loadConfig(),
+				"mics":            listMicSources(),
+				"phrases":         calibrationPhrases,
+				"start_at_signin": isAutoStartEnabled(),
 			})
 			return
 		}
@@ -261,8 +253,9 @@ func startWebUI(addr string) error {
 			return
 		}
 		var req struct {
-			Config  Config `json:"config"`
-			Restart bool   `json:"restart"`
+			Config        Config `json:"config"`
+			Restart       bool   `json:"restart"`
+			StartAtSignIn *bool  `json:"start_at_signin,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -272,12 +265,13 @@ func startWebUI(addr string) error {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if req.StartAtSignIn != nil {
+			_ = setAutoStartEnabled(*req.StartAtSignIn)
+		}
 		if req.Restart {
 			go func() {
 				time.Sleep(150 * time.Millisecond)
-				if exec.Command("systemctl", "--user", "restart", "voxstilus.service").Run() != nil {
-					_ = exec.Command("systemctl", "--user", "restart", "talk-to-type.service").Run()
-				}
+				restartBackgroundService()
 			}()
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -315,7 +309,7 @@ func startWebUI(addr string) error {
 		trainMu.Unlock()
 
 		cfg := loadConfig()
-		heard, err := transcribePCM(pcm, cfg)
+		heard, err := transcribeWAV(encodeWAV(pcm), cfg)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -350,46 +344,44 @@ func startWebUI(addr string) error {
 		if cfg.CustomDictionary == nil {
 			cfg.CustomDictionary = map[string]string{}
 		}
-		promptLower := strings.ToLower(cfg.CustomWordsPrompt)
-		var appendTerms []string
-		seenNew := map[string]bool{}
-		addPromptTerm := func(raw string) {
-			term := strings.TrimSpace(raw)
-			if term == "" {
-				return
+		existingPrompt := []string{}
+		seen := map[string]bool{}
+		for _, p := range strings.Split(cfg.CustomWordsPrompt, ",") {
+			t := strings.TrimSpace(p)
+			if t != "" {
+				existingPrompt = append(existingPrompt, t)
+				seen[strings.ToLower(t)] = true
 			}
-			low := strings.ToLower(term)
-			if strings.Contains(promptLower, low) || seenNew[low] {
-				return
-			}
-			seenNew[low] = true
-			appendTerms = append(appendTerms, term)
 		}
 		added := 0
 		for _, pair := range req.Pairs {
 			src := strings.ToLower(strings.TrimSpace(pair[0]))
 			dst := strings.TrimSpace(pair[1])
 			if src != "" && dst != "" {
+				if _, isStop := learnerStopwords[src]; isStop {
+					continue
+				}
+				if _, isStopDst := learnerStopwords[strings.ToLower(dst)]; isStopDst {
+					continue
+				}
 				if cfg.CustomDictionary[src] != dst {
 					cfg.CustomDictionary[src] = dst
 					added++
 				}
-				addPromptTerm(dst)
+				if !seen[strings.ToLower(dst)] {
+					existingPrompt = append(existingPrompt, dst)
+					seen[strings.ToLower(dst)] = true
+				}
 			}
 		}
 		for _, rawTerm := range req.PromptTerms {
-			addPromptTerm(rawTerm)
-		}
-		if len(appendTerms) > 0 && len(cfg.CustomWordsPrompt) < 220 {
-			base := strings.TrimSpace(cfg.CustomWordsPrompt)
-			if base == "" {
-				cfg.CustomWordsPrompt = "Notes about " + strings.Join(appendTerms, " and ") + "."
-			} else if len(appendTerms) == 1 {
-				cfg.CustomWordsPrompt = strings.TrimRight(base, ".") + " and " + appendTerms[0] + "."
-			} else {
-				cfg.CustomWordsPrompt = strings.TrimRight(base, ".!?") + ". Also mentioning " + strings.Join(appendTerms, ", ") + "."
+			term := strings.TrimSpace(rawTerm)
+			if term != "" && !seen[strings.ToLower(term)] {
+				existingPrompt = append(existingPrompt, term)
+				seen[strings.ToLower(term)] = true
 			}
 		}
+		cfg.CustomWordsPrompt = strings.Join(existingPrompt, ", ")
 		if err := saveFullConfig(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -397,6 +389,78 @@ func startWebUI(addr string) error {
 		go prewarmSTT(cfg)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "added": added})
+	})
+
+	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		cfg := loadConfig()
+		mics := listMicSources()
+		binPath, _ := findWhisperServerBin()
+		_, modelErr := os.Stat(cfg.WhisperModelPath)
+		sttOnline := isTCPOpen("127.0.0.1:18080")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"stt_online":   sttOnline,
+			"stt_endpoint": cfg.STTEndpoint,
+			"bin_found":    binPath != "",
+			"model_found":  modelErr == nil,
+			"model_path":   cfg.WhisperModelPath,
+			"mic_count":    len(mics),
+			"mics":         mics,
+			"hold_key":     cfg.HoldKey,
+			"last_event":   lastEvt,
+		})
+	})
+
+	mux.HandleFunc("/api/heal/restart-stt", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		stopSTTServer()
+		cfg := loadConfig()
+		err := ensureWhisperServer(cfg)
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "Speech engine restarted OK"})
+	})
+
+	mux.HandleFunc("/api/heal/test-chime", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		playRawChimeAsync(startChimePCM)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/heal/clean-stopwords", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		cfg := loadConfig()
+		removed := 0
+		for k, v := range cfg.CustomDictionary {
+			if _, stopK := learnerStopwords[strings.ToLower(strings.TrimSpace(k))]; stopK {
+				delete(cfg.CustomDictionary, k)
+				removed++
+				continue
+			}
+			if _, stopV := learnerStopwords[strings.ToLower(strings.TrimSpace(v))]; stopV {
+				delete(cfg.CustomDictionary, k)
+				removed++
+			}
+		}
+		if err := saveFullConfig(cfg); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "removed": removed})
 	})
 
 	log.Printf("[UI] Pure-Go Settings & Live Preview UI listening on http://%s", addr)
@@ -420,32 +484,12 @@ func openWebUI(query string) int {
 	}
 
 	targetURL := "http://" + addr + "/" + query
-	var cmd *exec.Cmd
-	for _, browser := range []string{"brave-origin", "brave", "google-chrome-stable", "chromium", "chromium-browser"} {
-		if p, err := exec.LookPath(browser); err == nil {
-			cmd = exec.Command(p, "--app="+targetURL)
-			cmd.Env = append(os.Environ(), "GSETTINGS_BACKEND=memory")
-			break
-		}
-	}
-	if cmd == nil {
-		if p, err := exec.LookPath("xdg-open"); err == nil {
-			cmd = exec.Command(p, targetURL)
-		}
-	}
-	if cmd == nil {
+	if err := openBrowserURL(targetURL, startedLocal); err != nil {
 		fmt.Printf("Open VoxStilus UI in your browser: %s\n", targetURL)
 		if startedLocal {
 			select {}
 		}
 		return 0
-	}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to open UI (%s): %v\n", targetURL, err)
-		return 1
-	}
-	if startedLocal {
-		_ = cmd.Wait()
 	}
 	return 0
 }
@@ -471,76 +515,142 @@ const webUIHTML = `<!doctype html>
     --ok:#27a644;
     --warn:#f0bf00;
     --bad:#eb5757;
+    --text-head: #f7f8f8;
+    --bg-3: #161718;
+    --bg-active: #232425;
+    --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Consolas, monospace;
   }
-  * { box-sizing:border-box; }
-  html { color-scheme:dark; }
-  body { margin:0; background:var(--bg); color:var(--text); padding:20px; font-family:"Inter Variable",Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif; font-size:13px; line-height:1.5; letter-spacing:-0.005em; }
-  .wrap { max-width:760px; margin:0 auto; }
-  .banner { position:relative; overflow:hidden; background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:16px; text-align:center; margin-bottom:12px; }
-  /* Subtle monochrome fade while swapping between brand names */
-  .banner h1 { position:relative; margin:0; font-size:22px; font-weight:600; letter-spacing:-0.01em; display:inline-block; cursor:pointer; user-select:none; color:var(--text); transition:opacity 120ms ease; }
-  .banner h1:hover { opacity:.85; }
-  .banner h1.brand-swap { animation:brand-fade .4s ease-in-out; }
-  @keyframes brand-fade { 50% { opacity:.35; } }
-  @media (prefers-reduced-motion: reduce) {
-    .banner h1.brand-swap { animation:none; }
+  * { box-sizing: border-box; font-family: "Inter Variable", Inter, "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); padding: 24px 20px 40px; font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 780px; margin: 0 auto; }
+  .banner {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 18px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 14px;
   }
-  .banner p { margin:4px 0 0; color:var(--text-2); font-size:12px; }
-  .preview { background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-bottom:14px; display:flex; align-items:center; gap:10px; }
-  .footer-motto { margin:28px auto 8px; text-align:center; font-style:italic; font-size:13px; letter-spacing:0.02em; color:var(--text-3); }
-  .dot { width:8px; height:8px; border-radius:50%; background:var(--text-3); flex:none; }
-  .dot.recording { background:var(--bad); }
-  .dot.transcribing { background:var(--warn); }
-  .dot.ok { background:var(--ok); }
-  .preview-text { font-size:13px; color:var(--text); min-height:18px; }
-  .tabs { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:12px; }
-  .tab { height:30px; padding:0 12px; border:none; border-radius:6px; background:transparent; color:var(--text-2); font:inherit; cursor:pointer; transition:background 120ms ease, color 120ms ease; }
-  .tab:hover, .tab:focus-visible { background:var(--bg-hover); color:var(--text); outline:none; }
-  .tab.active { background:var(--bg-hover); color:var(--text); font-weight:500; }
-  .panel { display:none; background:var(--bg-2); border:1px solid var(--line); border-radius:10px; padding:16px; }
-  .panel.active { display:block; }
-  label { display:block; font-size:12px; color:var(--text-2); margin:12px 0 4px; }
-  input[type=text], input[type=number], select, textarea { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font-size:13px; font-family:inherit; color-scheme:dark; }
-  input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus { outline:none; border-color:var(--line-focus); }
-  textarea { min-height:78px; font-family:ui-monospace,"JetBrains Mono","Cascadia Code",Consolas,monospace; font-size:12px; }
-  code { font-family:ui-monospace,"JetBrains Mono","Cascadia Code",Consolas,monospace; font-size:12px; background:var(--bg-2); border:1px solid var(--line); border-radius:4px; padding:1px 5px; color:var(--text); }
-  .chk { display:flex; align-items:flex-start; gap:8px; margin:8px 0; color:var(--text); font-size:13px; cursor:pointer; }
-  .chk input[type=checkbox] { margin-top:3px; flex:none; accent-color:var(--text-2); }
-  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:14px; }
-  button { height:30px; padding:0 12px; border-radius:6px; border:none; background:transparent; color:var(--text-2); font:inherit; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:background 120ms ease, color 120ms ease; }
-  button:hover, button:focus-visible { background:var(--bg-hover); color:var(--text); outline:none; }
+  .banner h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 590;
+    color: var(--text-head);
+    letter-spacing: -0.015em;
+    cursor: pointer;
+    user-select: none;
+  }
+  .banner p { margin: 2px 0 0; color: var(--text-2); font-size: 13px; }
+  .preview {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex: none; }
+  .dot.recording { background: var(--bad); box-shadow: 0 0 0 3px rgba(235,87,87,0.18); }
+  .dot.transcribing { background: var(--warn); box-shadow: 0 0 0 3px rgba(240,191,0,0.18); }
+  .preview-text { font-size: 13px; color: var(--text); min-height: 18px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--line); padding-bottom: 8px; }
+  .tab {
+    background: transparent;
+    color: var(--text-2);
+    border: 1px solid transparent;
+    padding: 7px 13px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 510;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .tab:hover { background: var(--bg-hover); border-color: var(--line-2); color: var(--text-head); }
+  .tab:active { background: var(--bg-active); color: #ffffff; }
+  .tab.active { background: var(--bg-3); color: var(--text-head); border-color: var(--line-2); }
+  .panel { display: none; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; padding: 18px; }
+  .panel.active { display: block; }
+  label { display: block; font-size: 12px; font-weight: 510; color: var(--text-2); margin: 12px 0 5px; }
+  label:first-child { margin-top: 0; }
+  input[type=text], input[type=number], select, textarea {
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--line-2);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 13px;
+    outline: none;
+  }
+  input[type=text]:focus, input[type=number]:focus, select:focus, textarea:focus {
+    border-color: var(--text-2);
+    box-shadow: 0 0 0 1px var(--line-2);
+  }
+  textarea { min-height: 82px; font-family: var(--mono); }
+  .chk { display: flex; align-items: center; gap: 8px; margin: 10px 0; color: var(--text); font-size: 13px; font-weight: 400; cursor: pointer; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 16px; }
+  button {
+    background: transparent;
+    color: var(--text-2);
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 8px 14px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 510;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  button:hover { background: var(--bg-hover); border-color: var(--line-2); color: var(--text-head); }
+  button:active { background: var(--bg-active); color: #ffffff; }
   button.primary { font-weight:600; }
-  button:disabled, button[disabled] { opacity:0.4; cursor:default; }
-  button:disabled:hover, button[disabled]:hover { background:transparent; color:var(--text-2); }
-  .status { font-size:12px; color:var(--ok); margin-top:10px; min-height:16px; }
-  .phrase { font-size:18px; font-weight:600; margin:10px 0; }
-  @media (max-width: 520px) {
-    body { padding:12px; }
-    .panel { padding:12px; }
+  .status { font-size: 13px; color: var(--ok); margin-top: 12px; min-height: 18px; }
+  .phrase { font-size: 18px; font-weight: 590; color: var(--text-head); margin: 10px 0; }
+  .subbox { border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin-bottom: 16px; background: var(--bg); }
+  .subhead { font-size: 11px; color: var(--text-2); letter-spacing: 0.06em; text-transform: uppercase; font-weight: 590; margin-bottom: 4px; }
+  .footer-motto { margin: 28px auto 8px; text-align: center; font-style: italic; font-size: 13px; letter-spacing: 0.02em; color: var(--text-3); }
+  .banner h1.brand-swap { animation: brand-fade .4s ease-in-out; }
+  @keyframes brand-fade { 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) {
+    .banner h1.brand-swap { animation: none; }
+  }
+  @media (max-width: 600px) {
+    body { padding: 14px 12px 28px; }
+    .panel { padding: 14px; }
+    .tabs { gap: 2px; }
+    .tab { padding: 6px 10px; font-size: 13px; }
   }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="banner">
-    <h1 id="brandTitle" data-text="VoxStilus">VoxStilus</h1>
-    <p>Talk instead of type. Runs on your own PC.</p>
+    <div>
+      <h1 id="brandTitle" data-text="VoxStilus" title="VoxStilus / Talk-n' Type (click to switch)">VoxStilus</h1>
+      <p>Talk instead of type. Runs on your own PC.</p>
+    </div>
   </div>
   <div class="preview">
     <div id="dot" class="dot"></div>
-    <div id="previewText" class="preview-text">Idle — hold Right Alt to dictate</div>
+    <div id="previewText" class="preview-text">Idle — hold trigger key to dictate</div>
   </div>
   <div class="tabs">
     <button class="tab active" onclick="showTab('input',this)">Input &amp; Audio</button>
     <button class="tab" onclick="showTab('cleanup',this)">Cleanup &amp; Dictionary</button>
     <button class="tab" onclick="showTab('models',this)">Models &amp; Prompt</button>
     <button class="tab" onclick="showTab('train',this)">Train My Voice</button>
+    <button class="tab" onclick="showTab('health',this); refreshHealth();">Health &amp; Self-Heal</button>
   </div>
 
   <div id="tab-input" class="panel active">
     <label>Trigger Mode</label>
     <select id="trigger_mode"><option value="hold">Hold to Talk</option><option value="toggle">Tap to Toggle</option></select>
-    <label>Trigger Key (evdev name)</label>
+    <label>Trigger Key (e.g. KEY_RIGHTCTRL, KEY_RIGHTALT, KEY_F13)</label>
     <input type="text" id="hold_key">
     <label>Microphone Device (empty = System Default)</label>
     <select id="mic_device"><option value="">System Default</option></select>
@@ -548,7 +658,8 @@ const webUIHTML = `<!doctype html>
     <input type="number" id="sentence_pause_ms">
     <label>Recording Retention (hours)</label>
     <input type="number" id="recording_retention_hours">
-    <label class="chk"><input type="checkbox" id="auto_duck_media"> Auto-duck speakers (40%) &amp; pause media while recording</label>
+    <label class="chk"><input type="checkbox" id="start_at_signin"> Start VoxStilus automatically at Windows sign-in</label>
+    <label class="chk"><input type="checkbox" id="auto_duck_media"> Auto-duck speakers &amp; pause media while recording</label>
     <label class="chk"><input type="checkbox" id="preserve_clipboard"> Preserve existing clipboard (save before paste &amp; restore after)</label>
     <label class="chk"><input type="checkbox" id="audio_feedback"> Play subtle audio chime on recording start/stop (zero focus steal)</label>
     <label class="chk"><input type="checkbox" id="notify_feedback"> Show transient desktop notification on recording start/stop</label>
@@ -562,10 +673,10 @@ const webUIHTML = `<!doctype html>
     <label>Voice Snippets (trigger = expansion, one per line)</label>
     <textarea id="voice_snippets"></textarea>
     <label class="chk"><input type="checkbox" id="janus_enabled"> Enable local AI grammar cleanup (Recommended: Janus API Gateway)</label>
-    <label>Chat Completions Endpoint (Janus default :8080, or Ollama :11434/v1/chat/completions)</label>
-    <input type="text" id="janus_url" placeholder="http://127.0.0.1:8080/v1/chat/completions">
+    <label>Chat Completions Endpoint (Janus Windows :8990/v1/chat/completions or Linux :8080)</label>
+    <input type="text" id="janus_url" placeholder="http://127.0.0.1:8990/v1/chat/completions">
     <label>Model Name (optional with Janus; set for Ollama / LM Studio)</label>
-    <input type="text" id="janus_model" placeholder="leave blank for Janus auto-routing, e.g. llama3.2">
+    <input type="text" id="janus_model" placeholder="leave blank for Janus auto-routing">
   </div>
 
   <div id="tab-models" class="panel">
@@ -578,8 +689,8 @@ const webUIHTML = `<!doctype html>
   </div>
 
   <div id="tab-train" class="panel">
-    <div style="border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px;background:var(--bg)">
-      <div style="font-size:11px;color:var(--text-2);letter-spacing:1px;font-weight:600;margin-bottom:4px">CUSTOM WORD OR WEBSITE TRAINING</div>
+    <div class="subbox">
+      <div class="subhead">Custom Word or Website Training</div>
       <p style="font-size:12px;color:var(--text-2);margin:0 0 10px">Type any tricky website, name, or phrase (e.g., <code>adeptuscamini.com</code>), click <b>Record Take</b>, say it out loud, then click <b>Stop</b>. Record 2&ndash;3 takes if it hears slight variations, then save.</p>
       <label style="margin-top:0">Target Text to Type</label>
       <input type="text" id="customTarget" placeholder="e.g., adeptuscamini.com">
@@ -593,8 +704,8 @@ const webUIHTML = `<!doctype html>
     </div>
 
     <div style="border-top:1px solid var(--line);padding-top:14px">
-      <div style="font-size:11px;color:var(--text-2);letter-spacing:1px;margin-bottom:4px">GUIDED 20-PHRASE CALIBRATION</div>
-      <div id="trainProgress" style="font-size:11px;color:var(--text-2);letter-spacing:1px">PHRASE 1</div>
+      <div class="subhead">Guided 20-Phrase Calibration</div>
+      <div id="trainProgress" style="font-size:11px;color:var(--text-3);letter-spacing:0.06em">PHRASE 1</div>
       <div id="trainPhrase" class="phrase"></div>
       <div id="trainHeard" style="font-size:13px;color:var(--text-2);margin-bottom:8px">Click Record, speak clearly, then Stop.</div>
       <textarea id="trainLearned" readonly placeholder="Learned corrections will appear here..."></textarea>
@@ -606,53 +717,52 @@ const webUIHTML = `<!doctype html>
     </div>
   </div>
 
+  <div id="tab-health" class="panel">
+    <div class="subbox">
+      <div class="subhead">Live System Check</div>
+      <div id="healthList" style="font-size:13px;line-height:1.8;color:var(--text)">Checking...</div>
+      <div class="row">
+        <button class="primary" onclick="healRestartSTT()">Restart Speech Engine</button>
+        <button onclick="healTestChime()">Test Start Chime</button>
+        <button onclick="healCleanStopwords()">Clean Bad Dictionary Words</button>
+        <button onclick="refreshHealth()">Refresh Check</button>
+        <button onclick="copyDiag()">Copy Diagnostic Summary</button>
+      </div>
+      <div id="healStatus" class="status"></div>
+    </div>
+    <p style="font-size:12px;color:var(--text-2);margin:0">Note: Windows blocks pasting into elevated (Run as Administrator) windows while VoxStilus runs as a normal user. If dictation works in Notepad but not in a specific terminal, run that terminal as a normal user.</p>
+  </div>
+
   <div class="row">
-    <button class="primary" onclick="saveCfg(false)">Save</button>
-    <button class="primary" onclick="saveCfg(true)">Save &amp; Restart Service</button>
+    <button class="primary" onclick="saveCfg(false)">Save Settings</button>
+    <button onclick="saveCfg(true)">Save &amp; Apply</button>
   </div>
   <div id="status" class="status"></div>
   <p class="footer-motto" lang="la" title="We refuse to accept the same broken things, we build differently!">Recusamus eadem fracta accipere. Nos aliter aedificamus.</p>
 </div>
 <script>
-let phrases = [], pIdx = 0, recActive = false, customRecActive = false, learnedPairs = [], customTargets = [];
+let phrases = [], pIdx = 0, recActive = false, learnedPairs = [];
+let customRecActive = false, customTargets = [];
 const es = new EventSource('/api/events');
 es.onmessage = (e) => {
-  const ev = JSON.parse(e.data);
+  const d = JSON.parse(e.data);
   const dot = document.getElementById('dot');
-  dot.className = 'dot ' + (ev.state || '');
   const txt = document.getElementById('previewText');
-  if (ev.state === 'recording') txt.textContent = ev.text ? ev.text : 'Listening (internal preview)...';
-  else if (ev.state === 'transcribing') txt.textContent = 'Finalizing...';
-  else txt.textContent = ev.text ? 'Last pasted: ' + ev.text : 'Idle — hold Right Alt to dictate';
+  dot.className = 'dot ' + (d.state || '');
+  if (d.state === 'recording') txt.textContent = d.text ? ('Recording: ' + d.text) : 'Recording — speak now...';
+  else if (d.state === 'transcribing') txt.textContent = 'Transcribing...';
+  else if (d.state === 'notice') txt.textContent = d.text || 'Please try saying that again.';
+  else txt.textContent = d.text ? ('Last: ' + d.text) : 'Idle — hold trigger key to dictate';
 };
-(function brandGlitch() {
+(function() {
   const el = document.getElementById('brandTitle');
   if (!el) return;
-  const banner = el.closest('.banner');
-  const NAMES = ['VoxStilus', "Talk-n' Type"];
-  const SWAP_MS = 580, HOLD_MS = 4800;
-  let i = 0;
-  const setBrand = (name) => {
-    el.textContent = name;
-    el.setAttribute('data-text', name);
-  };
-  setBrand(NAMES[0]);
-  const swap = () => {
-    i = (i + 1) % NAMES.length;
-    el.classList.remove('brand-swap');
-    if (banner) banner.classList.remove('glitching');
-    void el.offsetWidth;
-    el.classList.add('brand-swap');
-    if (banner) banner.classList.add('glitching');
-    setTimeout(() => setBrand(NAMES[i]), SWAP_MS * 0.44);
-    setTimeout(() => {
-      el.classList.remove('brand-swap');
-      if (banner) banner.classList.remove('glitching');
-    }, SWAP_MS);
-  };
-  setInterval(swap, HOLD_MS);
-  el.addEventListener('click', swap);
-  el.title = "VoxStilus / Talk-n' Type (click to switch)";
+  const names = ["VoxStilus (Talk-n' Type)", "Talk-n' Type (VoxStilus)"];
+  let idx = 0;
+  el.addEventListener('click', () => {
+    idx = (idx + 1) % names.length;
+    el.textContent = names[idx];
+  });
 })();
 function showTab(name, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
@@ -683,10 +793,11 @@ async function load() {
     const opt = document.createElement('option'); opt.value = m; opt.textContent = m; micSel.appendChild(opt);
   });
   document.getElementById('trigger_mode').value = c.trigger_mode || 'hold';
-  document.getElementById('hold_key').value = c.hold_key || 'KEY_RIGHTALT';
+  document.getElementById('hold_key').value = c.hold_key || 'KEY_RIGHTCTRL';
   micSel.value = c.mic_device || '';
   document.getElementById('sentence_pause_ms').value = c.sentence_pause_ms || 700;
   document.getElementById('recording_retention_hours').value = c.recording_retention_hours || 24;
+  document.getElementById('start_at_signin').checked = !!data.start_at_signin;
   document.getElementById('auto_duck_media').checked = !!c.auto_duck_media;
   document.getElementById('preserve_clipboard').checked = c.preserve_clipboard !== false;
   document.getElementById('audio_feedback').checked = c.audio_feedback !== false;
@@ -709,7 +820,7 @@ async function load() {
 async function saveCfg(restart) {
   const cfg = {
     trigger_mode: document.getElementById('trigger_mode').value,
-    hold_key: document.getElementById('hold_key').value.trim() || 'KEY_RIGHTALT',
+    hold_key: document.getElementById('hold_key').value.trim() || 'KEY_RIGHTCTRL',
     mic_device: document.getElementById('mic_device').value,
     sentence_pause_ms: parseInt(document.getElementById('sentence_pause_ms').value, 10) || 700,
     recording_retention_hours: parseInt(document.getElementById('recording_retention_hours').value, 10) || 24,
@@ -728,8 +839,13 @@ async function saveCfg(restart) {
     whisper_model_path: document.getElementById('whisper_model_path').value.trim(),
     custom_words_prompt: document.getElementById('custom_words_prompt').value.trim(),
   };
-  await fetch('/api/config', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({config:cfg, restart}) });
-  document.getElementById('status').textContent = restart ? 'Saved & restarted service.' : 'Saved settings.';
+  const startAtSignIn = document.getElementById('start_at_signin').checked;
+  await fetch('/api/config', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({config:cfg, restart, start_at_signin: startAtSignIn})
+  });
+  document.getElementById('status').textContent = restart ? '✓ Saved & applied settings.' : '✓ Saved settings.';
 }
 function refreshPhrase() {
   if (!phrases.length) return;
@@ -822,15 +938,58 @@ async function saveCustomTraining() {
     body:JSON.stringify({pairs, prompt_terms: promptTerms})
   });
   const d = await res.json();
-  document.getElementById('status').textContent = 'Saved custom rules (' + (d.added || 0) + ' new dictionary entries) & updated Whisper prompt!';
+  document.getElementById('status').textContent = '✓ Saved custom rules (' + (d.added || 0) + ' new dictionary entries) & updated Whisper prompt!';
   load();
 }
 function nextPhrase() { pIdx++; refreshPhrase(); }
 async function saveTraining() {
   const res = await fetch('/api/train/save', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pairs:learnedPairs}) });
   const d = await res.json();
-  document.getElementById('status').textContent = 'Saved ' + (d.added || 0) + ' voice calibration rules!';
+  document.getElementById('status').textContent = '✓ Saved ' + (d.added || 0) + ' voice calibration rules!';
   load();
+}
+let lastHealthData = null;
+async function refreshHealth() {
+  const res = await fetch('/api/health');
+  const h = await res.json();
+  lastHealthData = h;
+  const rows = [
+    'Speech Engine (whisper-server): ' + (h.stt_online ? 'OK ✓ Running' : 'Issue ✗ Offline (click Restart Speech Engine)'),
+    'Whisper Model File: ' + (h.model_found ? 'OK ✓ Found' : 'Issue ✗ Missing (' + (h.model_path || '') + ')'),
+    'Microphones Detected: ' + (h.mic_count > 0 ? ('OK ✓ ' + h.mic_count + ' (' + (h.mics || []).join(', ') + ')') : 'Issue ✗ None detected'),
+    'Trigger Key: ' + (h.hold_key || 'KEY_RIGHTCTRL'),
+  ];
+  document.getElementById('healthList').innerHTML = rows.map(r => '<div>' + r.replace(/</g,'&lt;') + '</div>').join('');
+}
+async function healRestartSTT() {
+  document.getElementById('healStatus').textContent = 'Restarting speech engine...';
+  const res = await fetch('/api/heal/restart-stt', {method:'POST'});
+  const d = await res.json();
+  document.getElementById('healStatus').textContent = d.ok ? '✓ Speech engine restarted and ready.' : ('✗ Restart failed: ' + (d.error || 'unknown'));
+  refreshHealth();
+}
+async function healTestChime() {
+  await fetch('/api/heal/test-chime', {method:'POST'});
+  document.getElementById('healStatus').textContent = '✓ Played start chime — did you hear it?';
+}
+async function healCleanStopwords() {
+  const res = await fetch('/api/heal/clean-stopwords', {method:'POST'});
+  const d = await res.json();
+  document.getElementById('healStatus').textContent = '✓ Cleaned ' + (d.removed || 0) + ' accidental stopword rules.';
+  load();
+}
+async function copyDiag() {
+  if (!lastHealthData) await refreshHealth();
+  const h = lastHealthData || {};
+  const txt = [
+    'VoxStilus Diagnostic Summary',
+    'Speech Engine Online: ' + !!h.stt_online,
+    'Model Found: ' + !!h.model_found,
+    'Microphones: ' + (h.mic_count || 0),
+    'Trigger Key: ' + (h.hold_key || '')
+  ].join('\n');
+  await navigator.clipboard.writeText(txt);
+  document.getElementById('healStatus').textContent = '✓ Diagnostic summary copied to clipboard (no transcripts included).';
 }
 load();
 </script>
