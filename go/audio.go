@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"io"
 	"math"
 	"strings"
@@ -147,45 +146,19 @@ func encodeWAV(pcm []byte) []byte {
 
 var _ = io.EOF
 
-type duckedStream struct {
-	index   int
-	prevPct string
-}
-
-type pactlSinkInput struct {
-	Index      int                                                      `json:"index"`
-	Corked     bool                                                     `json:"corked"`
-	Mute       bool                                                     `json:"mute"`
-	Volume     map[string]struct{ ValuePercent string `json:"value_percent"` } `json:"volume"`
-	Properties map[string]string                                        `json:"properties"`
-}
-
-func parseActivePlaybackStreams(raw []byte) []duckedStream {
-	var inputs []pactlSinkInput
-	if err := json.Unmarshal(raw, &inputs); err != nil {
-		return nil
-	}
-	var out []duckedStream
-	for _, in := range inputs {
-		if in.Corked || in.Mute {
+func parsePlayerList(raw []byte) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(string(raw), "\n") {
+		p := strings.TrimSpace(line)
+		if p == "" {
 			continue
 		}
-		app := strings.ToLower(in.Properties["application.name"])
-		bin := strings.ToLower(in.Properties["application.process.binary"])
-		if strings.Contains(app, "voxstilus") || strings.Contains(bin, "pw-cat") {
+		if _, ok := seen[p]; ok {
 			continue
 		}
-		pct := ""
-		for _, ch := range in.Volume {
-			if ch.ValuePercent != "" {
-				pct = ch.ValuePercent
-				break
-			}
-		}
-		if pct == "" {
-			continue
-		}
-		out = append(out, duckedStream{index: in.Index, prevPct: pct})
+		seen[p] = struct{}{}
+		out = append(out, p)
 	}
 	return out
 }

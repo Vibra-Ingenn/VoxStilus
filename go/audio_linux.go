@@ -4,9 +4,7 @@ package main
 
 import (
 	"fmt"
-	"math"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -126,10 +124,9 @@ func (r *AudioRecorder) Stop() []byte {
 }
 
 type VolumeDucker struct {
-	mu          sync.Mutex
-	duckTo      float64
-	pausedMedia bool
-	streams     []duckedStream
+	mu            sync.Mutex
+	duckTo        float64
+	pausedPlayers []string
 }
 
 func NewVolumeDucker(duckTo float64) *VolumeDucker {
@@ -143,62 +140,48 @@ func (d *VolumeDucker) Duck(enabled bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if !d.pausedMedia {
-		if pPath, err := exec.LookPath("playerctl"); err == nil {
-			if out, err := exec.Command(pPath, "status").Output(); err == nil {
-				if strings.EqualFold(strings.TrimSpace(string(out)), "Playing") {
-					if exec.Command(pPath, "pause").Run() == nil {
-						d.pausedMedia = true
-					}
-				}
-			}
-		}
+	if len(d.pausedPlayers) > 0 {
+		return
 	}
 
-	if len(d.streams) > 0 {
-		return
-	}
-	pactlPath, err := exec.LookPath("pactl")
+	// Only pause/resume via playerctl; never call pactl set-sink-input-mute or
+	// set-sink-input-volume because WirePlumber persists per-app mute/volume to
+	// stream-properties, leaving streams that close while paused permanently muted.
+	pPath, err := exec.LookPath("playerctl")
 	if err != nil {
 		return
 	}
-	out, err := exec.Command(pactlPath, "-f", "json", "list", "sink-inputs").Output()
+	out, err := exec.Command(pPath, "-l").Output()
 	if err != nil {
 		return
 	}
-	targetPct := int(math.Round(d.duckTo * 100))
-	if targetPct < 1 {
-		targetPct = 1
-	}
-	for _, s := range parseActivePlaybackStreams(out) {
-		numStr := strings.TrimSuffix(strings.TrimSpace(s.prevPct), "%")
-		if curPct, err := strconv.Atoi(numStr); err == nil && curPct <= targetPct {
+	for _, player := range parsePlayerList(out) {
+		st, err := exec.Command(pPath, "-p", player, "status").Output()
+		if err != nil {
 			continue
 		}
-		if exec.Command(pactlPath, "set-sink-input-volume", strconv.Itoa(s.index), fmt.Sprintf("%d%%", targetPct)).Run() == nil {
-			d.streams = append(d.streams, s)
+		if strings.EqualFold(strings.TrimSpace(string(st)), "Playing") {
+			if exec.Command(pPath, "-p", player, "pause").Run() == nil {
+				d.pausedPlayers = append(d.pausedPlayers, player)
+			}
 		}
 	}
 }
 
 func (d *VolumeDucker) Restore() {
 	d.mu.Lock()
-	streams := d.streams
-	d.streams = nil
-	resume := d.pausedMedia
-	d.pausedMedia = false
+	players := d.pausedPlayers
+	d.pausedPlayers = nil
 	d.mu.Unlock()
 
-	if resume {
-		if pPath, err := exec.LookPath("playerctl"); err == nil {
-			_ = exec.Command(pPath, "play").Run()
-		}
+	if len(players) == 0 {
+		return
 	}
-	if len(streams) > 0 {
-		if pactlPath, err := exec.LookPath("pactl"); err == nil {
-			for _, s := range streams {
-				_ = exec.Command(pactlPath, "set-sink-input-volume", strconv.Itoa(s.index), s.prevPct).Run()
-			}
-		}
+	pPath, err := exec.LookPath("playerctl")
+	if err != nil {
+		return
+	}
+	for _, p := range players {
+		_ = exec.Command(pPath, "-p", p, "play").Run()
 	}
 }

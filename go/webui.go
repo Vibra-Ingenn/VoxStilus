@@ -659,7 +659,7 @@ const webUIHTML = `<!doctype html>
     <label>Recording Retention (hours)</label>
     <input type="number" id="recording_retention_hours">
     <label class="chk"><input type="checkbox" id="start_at_signin"> Start VoxStilus automatically at Windows sign-in</label>
-    <label class="chk"><input type="checkbox" id="auto_duck_media"> Auto-duck speakers &amp; pause media while recording</label>
+    <label class="chk"><input type="checkbox" id="auto_duck_media"> Pause media while recording</label>
     <label class="chk"><input type="checkbox" id="preserve_clipboard"> Preserve existing clipboard (save before paste &amp; restore after)</label>
     <label class="chk"><input type="checkbox" id="audio_feedback"> Play subtle audio chime on recording start/stop (zero focus steal)</label>
     <label class="chk"><input type="checkbox" id="notify_feedback"> Show transient desktop notification on recording start/stop</label>

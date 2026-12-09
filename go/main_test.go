@@ -154,15 +154,11 @@ func TestConsecutiveDictationSpacingAndPunctuation(t *testing.T) {
 	}
 }
 
-func TestParseActivePlaybackStreams(t *testing.T) {
-	raw := []byte(`[
-		{"index": 10, "corked": true, "mute": false, "volume": {"front-left": {"value_percent": "100%"}}, "properties": {"application.name": "Firefox", "application.process.binary": "firefox"}},
-		{"index": 11, "corked": false, "mute": false, "volume": {"front-left": {"value_percent": "100%"}}, "properties": {"application.name": "pw-cat", "application.process.binary": "pw-cat"}},
-		{"index": 12, "corked": false, "mute": false, "volume": {"front-left": {"value_percent": "85%"}}, "properties": {"application.name": "Google Chrome", "application.process.binary": "chrome"}}
-	]`)
-	got := parseActivePlaybackStreams(raw)
-	if len(got) != 1 || got[0].index != 12 || got[0].prevPct != "85%" {
-		t.Fatalf("expected only active stream 12 at 85%%, got %#v", got)
+func TestParsePlayerList(t *testing.T) {
+	raw := []byte("  chromium.instance1  \n\nfirefox.instance2\nchromium.instance1\n")
+	got := parsePlayerList(raw)
+	if len(got) != 2 || got[0] != "chromium.instance1" || got[1] != "firefox.instance2" {
+		t.Fatalf("expected [chromium.instance1 firefox.instance2], got %#v", got)
 	}
 }
 
